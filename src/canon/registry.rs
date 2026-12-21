@@ -386,10 +386,21 @@ impl TypeRegistry {
             .get(g.index())
             .and_then(Option::as_ref)
             .expect("type owner must reference a live group");
-        record
-            .refcount
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
-            .expect("type group reference count overflow");
+        let mut prev = record.refcount.load(Ordering::Relaxed);
+        loop {
+            let next = prev
+                .checked_add(1)
+                .expect("type group reference count overflow");
+            match record.refcount.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     /// Fast-path decrement under a shared read lock. Returns `true` when `refcount > 1` was
@@ -404,12 +415,19 @@ impl TypeRegistry {
             .get(g.index())
             .and_then(Option::as_ref)
             .expect("type owner must reference a live group");
-        record
-            .refcount
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c > 1).then_some(c - 1)
-            })
-            .is_ok()
+        let mut prev = record.refcount.load(Ordering::Acquire);
+        while prev > 1 {
+            match record.refcount.compare_exchange_weak(
+                prev,
+                prev - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+        false
     }
 
     /// Removes a registration from the group owning `id` (a handle was dropped).
