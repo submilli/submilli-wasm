@@ -12,7 +12,10 @@ mod layout;
 mod materialize;
 mod registry;
 
-pub(crate) use layout::{ArrayLayout, Layout, RefKind, ScalarKind, Slot, StructLayout};
+pub(crate) use layout::{
+    ArrayLayout, FieldMeta, HeapCheck, Layout, RefKind, ScalarKind, Slot, StorageCheck,
+    StructLayout, TracePlan, TypeInfo, TypeInfoKind,
+};
 pub(crate) use materialize::{array_field, func_sig, struct_fields};
 pub(crate) use registry::TypeRegistry;
 
@@ -39,7 +42,7 @@ impl CanonicalTypeId {
         CanonicalTypeId(raw)
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self.0 as usize
     }
 }

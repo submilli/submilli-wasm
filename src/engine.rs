@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
-use crate::canon::{AggKind, CanonicalTypeId, GroupId, ModuleType, TypeRegistry};
+use crate::canon::{AggKind, CanonicalTypeId, GroupId, ModuleType, TypeInfo, TypeRegistry};
 use crate::config::{CollectorKind, Config};
 use crate::module::ModuleLimits;
 use crate::value::{FieldType, Finality, ValType};
@@ -34,8 +34,8 @@ struct EngineInner {
     collector: CollectorKind,
     /// Engine-wide GC-pressure threshold (bytes); also sizes each store's heap ceiling.
     gc_memory_threshold: Option<usize>,
-    /// Per-store pre-authorized GC budget (bytes): reservation growth within it skips the limiter,
-    /// and it caps a single growth step (`Config::gc_heap_reservation`).
+    /// Per-store pre-authorized GC budget (bytes): reservation growth within it skips the limiter
+    /// (`Config::gc_heap_reservation`).
     gc_heap_reservation: usize,
     /// Default validation-time complexity ceilings for `Module::new` — the untrusted tier
     /// (`Config::max_module_bytes` / `max_expanded_locals`, #32). Trusted modules override them
@@ -124,11 +124,14 @@ impl Engine {
 
     /// Adds a registration to the group owning `id` (a type handle was cloned / materialized).
     pub(crate) fn incref_type(&self, id: CanonicalTypeId) {
-        self.types_write().incref_type(id);
+        self.types_read().incref_type_shared(id);
     }
 
     /// Removes a registration from the group owning `id` (a type handle was dropped).
     pub(crate) fn decref_type(&self, id: CanonicalTypeId) {
+        if self.types_read().try_decref_type_shared(id) {
+            return;
+        }
         self.types_write().decref_type(id);
     }
 
@@ -144,6 +147,9 @@ impl Engine {
 
     /// Whether canonical type `sub` is a declared subtype of `sup`.
     pub(crate) fn is_subtype(&self, sub: CanonicalTypeId, sup: CanonicalTypeId) -> bool {
+        if sub == sup {
+            return true;
+        }
         self.types_read().is_subtype(sub, sup)
     }
 
@@ -226,6 +232,11 @@ impl Engine {
     /// type.
     pub(crate) fn array_field(&self, id: CanonicalTypeId) -> Result<FieldType> {
         crate::canon::array_field(self, id).ok_or_else(|| Error::msg("not a live array type"))
+    }
+
+    /// Precomputed runtime type metadata for `id` (read-lock only, zero handle materialization).
+    pub(crate) fn type_info(&self, id: CanonicalTypeId) -> Option<Arc<TypeInfo>> {
+        self.types_read().type_info(id)
     }
 
     /// Whether epoch-based interruption is enabled (`Config::epoch_interruption`).

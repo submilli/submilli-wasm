@@ -116,7 +116,8 @@ async fn drive_async<T>(exec: &mut Execution, store: &mut Store<T>, run_stop: us
             Outcome::GcGrow {
                 reserved_target,
                 bytes_needed,
-            } => exec.do_grow_gc(store, reserved_target, bytes_needed)?,
+                opportunistic,
+            } => exec.do_grow_gc(store, reserved_target, bytes_needed, opportunistic)?,
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Store-aware dynamic value validation and boundary argument coercion.
 
+use crate::canon::{AggKind, CanonicalTypeId, HeapCheck, StorageCheck};
 use crate::func::Func;
 use crate::store::{FuncEntity, StoreInner};
 use crate::value::{FuncType, HeapType, Val, ValType};
@@ -126,8 +127,8 @@ fn validate_live_reference(inner: &StoreInner, val: &Val) -> Result<()> {
     Ok(())
 }
 
-fn concrete_func_matches(inner: &StoreInner, func: Func, expected: &FuncType) -> bool {
-    let actual = match inner.func(func) {
+fn func_canonical_id(inner: &StoreInner, func: Func) -> CanonicalTypeId {
+    match inner.func(func) {
         FuncEntity::Wasm {
             instance,
             func_index,
@@ -135,13 +136,16 @@ fn concrete_func_matches(inner: &StoreInner, func: Func, expected: &FuncType) ->
             .instance(*instance)
             .module
             .inner()
-            .func_type(*func_index)
-            .canonical_id(),
+            .func_type_id(*func_index),
         FuncEntity::Host { ty, .. } => ty.canonical_id(),
         #[cfg(feature = "async")]
         FuncEntity::HostAsync { ty, .. } => ty.canonical_id(),
-    };
-    inner.engine().is_subtype(actual, expected.canonical_id())
+    }
+}
+
+fn concrete_func_matches(inner: &StoreInner, func: Func, expected: &FuncType) -> bool {
+    let actual = func_canonical_id(inner, func);
+    inner.object_is_subtype(actual, expected.canonical_id())
 }
 
 fn anyref_matches(
@@ -166,12 +170,103 @@ fn anyref_matches(
         HeapType::Eq => object.header.kind != ObjKind::Extern,
         HeapType::Struct => object.header.kind == ObjKind::Struct,
         HeapType::Array => object.header.kind == ObjKind::Array,
-        HeapType::ConcreteStruct(expected) if object.header.kind == ObjKind::Struct => inner
-            .engine()
-            .is_subtype(object.header.type_id, expected.canonical_id()),
-        HeapType::ConcreteArray(expected) if object.header.kind == ObjKind::Array => inner
-            .engine()
-            .is_subtype(object.header.type_id, expected.canonical_id()),
+        HeapType::ConcreteStruct(expected) if object.header.kind == ObjKind::Struct => {
+            inner.object_is_subtype(object.header.type_id, expected.canonical_id())
+        }
+        HeapType::ConcreteArray(expected) if object.header.kind == ObjKind::Array => {
+            inner.object_is_subtype(object.header.type_id, expected.canonical_id())
+        }
+        _ => false,
+    })
+}
+
+/// Handle-free equivalent of `field_value_matches` using precomputed [`StorageCheck`] metadata
+/// from `StoreInner::type_info`, avoiding `Engine::types` locks and handle materialization.
+pub(crate) fn storage_check_matches(
+    inner: &StoreInner,
+    check: StorageCheck,
+    val: &Val,
+) -> Result<bool> {
+    match check {
+        StorageCheck::I8 | StorageCheck::I16 | StorageCheck::I32 => Ok(matches!(val, Val::I32(_))),
+        StorageCheck::I64 => Ok(matches!(val, Val::I64(_))),
+        StorageCheck::F32 => Ok(matches!(val, Val::F32(_))),
+        StorageCheck::F64 => Ok(matches!(val, Val::F64(_))),
+        StorageCheck::V128 => Ok(matches!(val, Val::V128(_))),
+        StorageCheck::Ref { nullable, heap } => ref_check_matches(inner, nullable, heap, val),
+    }
+}
+
+fn ref_check_matches(
+    inner: &StoreInner,
+    nullable: bool,
+    heap: HeapCheck,
+    val: &Val,
+) -> Result<bool> {
+    if !ref_shape_matches(val, nullable, heap) {
+        return Ok(false);
+    }
+    validate_live_reference(inner, val)?;
+    match (val, heap) {
+        (Val::FuncRef(Some(f)), HeapCheck::Concrete(AggKind::Func, expected)) => {
+            Ok(inner.object_is_subtype(func_canonical_id(inner, *f), expected))
+        }
+        (Val::AnyRef(Some(v)), expected) => anyref_matches_check(inner, *v, expected),
+        _ => Ok(true),
+    }
+}
+
+fn ref_shape_matches(val: &Val, nullable: bool, heap: HeapCheck) -> bool {
+    use HeapCheck as H;
+    match (val, heap) {
+        (Val::FuncRef(v), H::NoFunc) => v.is_none() && nullable,
+        (Val::FuncRef(v), H::Func | H::Concrete(AggKind::Func, _)) => v.is_some() || nullable,
+        (Val::ExternRef(v), H::NoExtern) => v.is_none() && nullable,
+        (Val::ExternRef(v), H::Extern) => v.is_some() || nullable,
+        (Val::ExnRef(v), H::NoExn) => v.is_none() && nullable,
+        (Val::ExnRef(v), H::Exn) => v.is_some() || nullable,
+        (Val::AnyRef(v), H::None) => v.is_none() && nullable,
+        (
+            Val::AnyRef(v),
+            H::Any
+            | H::Eq
+            | H::I31
+            | H::Struct
+            | H::Array
+            | H::Concrete(AggKind::Struct | AggKind::Array, _),
+        ) => v.is_some() || nullable,
+        _ => false,
+    }
+}
+
+fn anyref_matches_check(
+    inner: &StoreInner,
+    reference: crate::value::Rooted<crate::value::AnyRef>,
+    expected: HeapCheck,
+) -> Result<bool> {
+    use crate::store::{decode_anyref_handle, AnyRefHandle, ObjKind};
+
+    let AnyRefHandle::Slot(_) = decode_anyref_handle(reference.raw()) else {
+        return Ok(matches!(
+            expected,
+            HeapCheck::Any | HeapCheck::Eq | HeapCheck::I31
+        ));
+    };
+    let slot = reference.gc_slot_checked(inner)?;
+    let object = inner
+        .gc_object(slot)
+        .ok_or_else(|| Error::msg("stale gc reference (object was collected)"))?;
+    Ok(match expected {
+        HeapCheck::Any => true,
+        HeapCheck::Eq => object.header.kind != ObjKind::Extern,
+        HeapCheck::Struct => object.header.kind == ObjKind::Struct,
+        HeapCheck::Array => object.header.kind == ObjKind::Array,
+        HeapCheck::Concrete(AggKind::Struct, expected) if object.header.kind == ObjKind::Struct => {
+            inner.object_is_subtype(object.header.type_id, expected)
+        }
+        HeapCheck::Concrete(AggKind::Array, expected) if object.header.kind == ObjKind::Array => {
+            inner.object_is_subtype(object.header.type_id, expected)
+        }
         _ => false,
     })
 }

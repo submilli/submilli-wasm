@@ -16,7 +16,7 @@
 
 use super::gc::anyref_slot;
 use super::Execution;
-use crate::canon::{ArrayLayout, CanonicalTypeId, Layout, Slot};
+use crate::canon::{ArrayLayout, CanonicalTypeId, Slot};
 use crate::error::ir_get;
 use crate::error::InternalError;
 use crate::instance::Instance;
@@ -186,8 +186,8 @@ impl Execution {
         // recovered from the object's canonical type via the engine registry. Typically called once
         // per array (a loop bound), so this lookup is amortized.
         let type_id = gc_object(inner, obj)?.header.type_id;
-        let stride = Layout::for_array(&inner.engine().array_field(type_id)?).stride();
-        self.push(Val::I32(arr_len(inner, obj, stride)? as i32));
+        let (layout, _) = inner.array_layout_info(type_id)?;
+        self.push(Val::I32(arr_len(inner, obj, layout.stride())? as i32));
         Ok(())
     }
 

@@ -240,6 +240,27 @@ impl<T: 'static> Store<T> {
         self.epoch_callback = Some(Box::new(callback));
     }
 
+    /// Checks whether this store's epoch deadline has been reached, invoking any installed
+    /// epoch-deadline callback and returning `Err(Trap::Interrupt)` when execution should stop.
+    /// Intended for long-running synchronous host loops so an expired deadline interrupts them
+    /// promptly instead of waiting for the host call to return.
+    pub fn check_epoch_deadline(&mut self) -> Result<()> {
+        self.recover_async_cancellation();
+        if !self.inner.engine().epoch_interruption()
+            || self.epoch_servicing
+            || !self.inner.epoch_deadline_reached()
+        {
+            return Ok(());
+        }
+        match crate::exec::epoch::nested_host_epoch_action(self)? {
+            UpdateDeadline::Continue(delta) => {
+                crate::exec::epoch::extend_epoch_deadline(self, delta);
+                Ok(())
+            }
+            _ => Err(crate::trap::Trap::Interrupt.into()),
+        }
+    }
+
     pub fn limiter(
         &mut self,
         limiter: impl (FnMut(&mut T) -> &mut dyn ResourceLimiter) + Send + Sync + 'static,

@@ -3,9 +3,9 @@
 
 use std::num::NonZeroU64;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::canon::CanonicalTypeId;
+use crate::canon::{CanonicalTypeId, TypeInfo};
 use crate::engine::Engine;
 use crate::extern_::{Global, Memory, Table, Tag};
 use crate::func::Func;
@@ -53,6 +53,49 @@ pub(crate) enum FuelStep {
 /// start at `1`. See [`StoreInner::check_handle`] (#34).
 static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Per-store cache of immutable canonical type metadata (layouts, field specs, trace plans, and
+/// supertype chains), indexed directly by `CanonicalTypeId::index()` to avoid hashing and shared
+/// `Engine::types` lock contention across concurrent stores.
+#[derive(Default, Debug)]
+pub(super) struct StoreTypeCache {
+    pub(super) types: Vec<Option<Arc<TypeInfo>>>,
+}
+
+/// Direct-indexed set of canonical type ids pinned by host GC allocations in this store.
+/// Avoids SipHash on every host `StructRef::new` / `ArrayRef::new*`.
+#[derive(Default, Debug)]
+pub(super) struct PinnedGcTypes {
+    present: Vec<bool>,
+    pub(super) list: Vec<CanonicalTypeId>,
+}
+
+impl PinnedGcTypes {
+    pub(super) fn insert(&mut self, id: CanonicalTypeId) -> bool {
+        let idx = id.index();
+        if self.present.get(idx).copied().unwrap_or(false) {
+            return false;
+        }
+        if self.present.len() <= idx {
+            self.present.resize(idx + 1, false);
+        }
+        self.present[idx] = true;
+        self.list.push(id);
+        true
+    }
+
+    pub(super) fn remove(&mut self, id: CanonicalTypeId) -> bool {
+        let idx = id.index();
+        if !self.present.get(idx).copied().unwrap_or(false) {
+            return false;
+        }
+        self.present[idx] = false;
+        if let Some(pos) = self.list.iter().rposition(|&item| item == id) {
+            self.list.swap_remove(pos);
+        }
+        true
+    }
+}
+
 /// Non-generic storage for all of a store's runtime entities.
 #[derive(Debug)]
 pub(crate) struct StoreInner {
@@ -89,7 +132,9 @@ pub(crate) struct StoreInner {
     /// Canonical type ids of host-allocated GC objects, each pinned with one type-registration
     /// (decref'd on store drop) so a host object outliving its `StructType` handle keeps its type
     /// (#27i; mirrors wasmtime's `gc_host_alloc_types`).
-    pub(super) gc_host_alloc_types: std::collections::HashSet<CanonicalTypeId>,
+    pub(super) gc_host_alloc_types: PinnedGcTypes,
+    /// Per-store cache of `TypeInfo` and pinned subtype relations for types live in this store.
+    pub(super) type_cache: Mutex<StoreTypeCache>,
     /// Active fuel — charged per op (meaningful only when `engine.consume_fuel()`).
     /// With an async yield interval this is the current slice; total = `fuel + fuel_reserve`.
     fuel: u64,
@@ -141,7 +186,8 @@ impl StoreInner {
             externrefs: ExternRefs::default(),
             gc,
             gc_roots: std::sync::RwLock::new(Vec::new()),
-            gc_host_alloc_types: std::collections::HashSet::new(),
+            gc_host_alloc_types: PinnedGcTypes::default(),
+            type_cache: Mutex::new(StoreTypeCache::default()),
             fuel: 0,
             fuel_reserve: 0,
             fuel_yield_interval: None,
@@ -481,7 +527,7 @@ impl Drop for StoreInner {
         // Release this store's GC reservation from the engine-wide committed total.
         self.engine.sub_gc_committed(self.gc.reserved());
         // Release the type-registrations pinned by host GC allocations.
-        for &id in &self.gc_host_alloc_types {
+        for &id in &self.gc_host_alloc_types.list {
             self.engine.decref_type(id);
         }
     }

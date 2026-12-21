@@ -670,6 +670,7 @@ impl Execution {
                     StepOutcome::GcGrow {
                         reserved_target,
                         bytes_needed,
+                        opportunistic,
                         return_ip,
                     } => {
                         self.frames
@@ -679,6 +680,7 @@ impl Execution {
                         return Ok(Outcome::GcGrow {
                             reserved_target,
                             bytes_needed,
+                            opportunistic,
                         });
                     }
                 }

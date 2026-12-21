@@ -130,7 +130,7 @@ fn null_collector_traps_when_limiter_denies_gc_growth() {
     let mut cfg = Config::new();
     cfg.collector(Collector::Null).gc_heap_reservation(0);
     let engine = Engine::new(&cfg).unwrap();
-    let mut store = Store::new(&engine, StoreLimitsBuilder::new().memory_size(1024).build());
+    let mut store = Store::new(&engine, StoreLimitsBuilder::new().memory_size(0).build());
     store.limiter(|s| s);
 
     let bytes = wat::parse_str(churn_module()).unwrap();
@@ -138,7 +138,7 @@ fn null_collector_traps_when_limiter_denies_gc_growth() {
     let inst = Instance::new(&mut store, &module, &[]).unwrap();
     let churn = inst.get_typed_func::<i32, ()>(&mut store, "churn").unwrap();
 
-    // The first `struct.new` needs a reservation larger than the 1 KiB the limiter allows → trap.
+    // The first `struct.new` needs bytes the 0-byte limiter denies → trap.
     let err = churn.call(&mut store, 10).unwrap_err();
     assert!(
         err.downcast_ref::<GcHeapOutOfMemory<()>>().is_some(),
@@ -636,5 +636,113 @@ fn rooted_externref_survives_then_stale_after_reclaim() {
     assert!(
         stale.data(&store).is_err(),
         "stale externref handle must fault after its entry is reclaimed"
+    );
+}
+
+struct CountingLimiter {
+    cap: usize,
+    grows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl submilli_wasm::ResourceLimiter for CountingLimiter {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> submilli_wasm::Result<bool> {
+        self.grows
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(desired <= self.cap)
+    }
+
+    fn table_growing(
+        &mut self,
+        _: usize,
+        _: usize,
+        _: Option<usize>,
+    ) -> submilli_wasm::Result<bool> {
+        Ok(true)
+    }
+}
+
+#[test]
+fn zero_reservation_grows_geometrically_with_limiter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Auto).gc_heap_reservation(0);
+    let engine = Engine::new(&cfg).unwrap();
+    let grows = Arc::new(AtomicUsize::new(0));
+    let mut store = Store::new(
+        &engine,
+        CountingLimiter {
+            cap: 32 << 20,
+            grows: Arc::clone(&grows),
+        },
+    );
+    store.limiter(|s| s);
+
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i16_pre = ArrayRefPre::new(&mut store, i16_ty);
+    let data = vec![0x41u16; 1024]; // 2 KiB each; 5,000 live = ~10 MiB
+    let mut live = Vec::with_capacity(5_000);
+    for _ in 0..5_000 {
+        live.push(ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &data).unwrap());
+    }
+    let count = grows.load(Ordering::Relaxed);
+    assert!(
+        count < 25,
+        "10 MiB live allocation should grow geometrically (< 25 grows), got {count}"
+    );
+    assert!(store.gc_heap_capacity() >= 10_000_000);
+}
+
+#[test]
+fn geometric_growth_falls_back_to_needed_bytes_near_limiter_cap() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Auto).gc_heap_reservation(0);
+    let engine = Engine::new(&cfg).unwrap();
+    let cap = 640 * 1024;
+    let mut store = Store::new(&engine, StoreLimitsBuilder::new().memory_size(cap).build());
+    store.limiter(|s| s);
+
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i16_pre = ArrayRefPre::new(&mut store, i16_ty);
+    let half = vec![0u16; 128 * 1024]; // 256 KiB each
+    let first = ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &half).unwrap();
+    let second = ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &half).unwrap();
+    assert_eq!(first.len(&store).unwrap(), 128 * 1024);
+    assert_eq!(second.len(&store).unwrap(), 128 * 1024);
+
+    // High-survival churn near the cap: 512 KiB live under a 640 KiB cap churning ~1 MiB of
+    // short-lived garbage must keep working even when proactive reservation growth is denied.
+    let small = vec![0u16; 512]; // 1 KiB
+    for _ in 0..1_000 {
+        let mut scope = RootScope::new(&mut store);
+        ArrayRef::new_from_i16_slice(&mut scope, &i16_pre, &small).unwrap();
+    }
+    assert!(store.gc_heap_capacity() <= cap);
+}
+
+#[test]
+fn scalar_array_gc_trace_skips_primitive_elements() {
+    let engine = engine_with(Collector::Auto);
+    let mut store = Store::new(&engine, ());
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i16_pre = ArrayRefPre::new(&mut store, i16_ty);
+    let big = vec![0x42u16; 1_000_000]; // 2 MB UTF-16 payload
+    let rooted = ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &big).unwrap();
+
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        store.gc();
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(rooted.len(&store).unwrap(), 1_000_000);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "50 collections over one 2 MB i16 array should be O(1), took {elapsed:?}"
     );
 }

@@ -186,3 +186,179 @@ fn slot_layout_is_compact() {
         core::mem::size_of::<Option<GcObject>>()
     );
 }
+
+#[test]
+fn zero_reservation_collection_count_scales_logarithmically() {
+    use crate::{
+        ArrayRef, ArrayRefPre, ArrayType, Collector, Config, Engine, FieldType, Mutability,
+        StorageType, Store, StoreLimitsBuilder,
+    };
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Auto).gc_heap_reservation(0);
+    let engine = Engine::new(&cfg).unwrap();
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(32 << 20).build(),
+    );
+    store.limiter(|s| s);
+
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i16_pre = ArrayRefPre::new(&mut store, i16_ty);
+    let chunk = vec![0x41u16; 1024]; // 2 KiB each; 5,000 live ≈ 10 MiB
+    let mut live = Vec::with_capacity(5_000);
+    for _ in 0..5_000 {
+        live.push(ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &chunk).unwrap());
+    }
+    let collections = store.inner.gc.collection_count();
+    assert!(
+        collections < 25,
+        "expected O(log N) collections (< 25) for 10 MiB live heap, got {collections}"
+    );
+}
+
+#[test]
+fn large_live_heap_churn_keeps_collections_bounded() {
+    use crate::{
+        ArrayRef, ArrayRefPre, ArrayType, Collector, Config, Engine, FieldType, Mutability,
+        RootScope, StorageType, Store, StoreLimitsBuilder,
+    };
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Auto).gc_heap_reservation(0);
+    let engine = Engine::new(&cfg).unwrap();
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(32 << 20).build(),
+    );
+    store.limiter(|s| s);
+
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i16_pre = ArrayRefPre::new(&mut store, i16_ty);
+    // Keep 4 MiB live across the loop.
+    let _live =
+        ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &vec![0u16; 2 * 1024 * 1024]).unwrap();
+    let before = store.inner.gc.collection_count();
+    // Churn 20 MiB of short-lived 4 KiB arrays.
+    let temp = vec![1u16; 2048];
+    for _ in 0..5_000 {
+        let mut scope = RootScope::new(&mut store);
+        ArrayRef::new_from_i16_slice(&mut scope, &i16_pre, &temp).unwrap();
+    }
+    let during = store.inner.gc.collection_count() - before;
+    assert!(
+        during < 20,
+        "20 MiB churn beside a 4 MiB live heap should not collect every 64 KiB (< 20), got {during}"
+    );
+}
+
+#[test]
+fn trace_plan_skips_scalar_arrays_and_traces_ref_arrays() {
+    use crate::canon::TracePlan;
+    use crate::{ArrayType, Engine, FieldType, Mutability, StorageType, ValType};
+
+    let engine = Engine::default();
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i8_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+    let any_ty = ArrayType::new(
+        &engine,
+        FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+    );
+
+    assert!(matches!(
+        engine
+            .type_info(i16_ty.canonical_id())
+            .map(|i| i.trace_plan()),
+        Some(TracePlan::Array {
+            stride: 2,
+            elem_ref: None
+        })
+    ));
+    assert!(matches!(
+        engine
+            .type_info(i8_ty.canonical_id())
+            .map(|i| i.trace_plan()),
+        Some(TracePlan::Array {
+            stride: 1,
+            elem_ref: None
+        })
+    ));
+    assert!(matches!(
+        engine
+            .type_info(any_ty.canonical_id())
+            .map(|i| i.trace_plan()),
+        Some(TracePlan::Array {
+            stride: 4,
+            elem_ref: Some(RefKind::Any)
+        })
+    ));
+}
+
+#[test]
+fn unused_ref_pre_does_not_poison_type_cache_on_id_reuse() {
+    use crate::{
+        ArrayRef, ArrayRefPre, ArrayType, Engine, FieldType, Mutability, StorageType, Store,
+        StructRefPre, StructType, ValType,
+    };
+
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, ());
+
+    // Build and drop a StructRefPre without allocating — its canonical type id is reclaimed.
+    let reused_id = {
+        let s_ty = StructType::new(
+            &engine,
+            [FieldType::new(
+                Mutability::Const,
+                StorageType::ValType(ValType::I32),
+            )],
+        )
+        .unwrap();
+        let id = s_ty.canonical_id();
+        let _pre = StructRefPre::new(&mut store, s_ty);
+        id
+    };
+
+    // Intern a different kind (ArrayType) that reuses the freed canonical id slot.
+    let a_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    assert_eq!(a_ty.canonical_id(), reused_id);
+    let a_pre = ArrayRefPre::new(&mut store, a_ty);
+    let arr = ArrayRef::new_from_i16_slice(&mut store, &a_pre, &[10, 20, 30]).unwrap();
+    assert_eq!(arr.len(&store).unwrap(), 3);
+    assert_eq!(arr.get(&store, 1).unwrap().unwrap_i32(), 20);
+}
+
+#[test]
+fn nonzero_reservation_high_survival_churn_grows_opportunistically() {
+    use crate::{
+        ArrayRef, ArrayRefPre, ArrayType, Collector, Config, Engine, FieldType, Mutability,
+        RootScope, StorageType, Store, StoreLimitsBuilder,
+    };
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Auto)
+        .gc_heap_reservation(256 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(4 << 20).build(),
+    );
+    store.limiter(|s| s);
+
+    let i16_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let i16_pre = ArrayRefPre::new(&mut store, i16_ty);
+    // Pin ~240 KiB (>75% of the 256 KiB reservation) live across the churn loop.
+    let _live =
+        ArrayRef::new_from_i16_slice(&mut store, &i16_pre, &vec![0u16; 120 * 1024]).unwrap();
+    let before = store.inner.gc.collection_count();
+    let temp = vec![1u16; 2048]; // 4 KiB
+    for _ in 0..200 {
+        let mut scope = RootScope::new(&mut store);
+        ArrayRef::new_from_i16_slice(&mut scope, &i16_pre, &temp).unwrap();
+    }
+    let during = store.inner.gc.collection_count() - before;
+    assert!(
+        during < 10,
+        "churn beside a 240 KiB live heap in a 256 KiB reservation should grow opportunistically (< 10 GCs), got {during}"
+    );
+}

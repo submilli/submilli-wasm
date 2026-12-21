@@ -3,12 +3,14 @@
 //! the public handle types (`FuncType`/`StructType`/`ArrayType`) from a canonical id.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use super::keys::{
     array_body, body_key, body_kind, func_body, resolve, resolve_body, struct_body, CBody, CField,
     CGroup, CHeap, CStore, CType, CVal, CanonRef,
 };
-use super::{AggKind, CanonicalTypeId, Finality, GroupId, ModuleType};
+use super::{AggKind, CanonicalTypeId, Finality, GroupId, ModuleType, TypeInfo};
 use crate::value::{FieldType, ValType};
 
 /// A registered canonical type (body refs resolved to absolute canonical ids).
@@ -18,12 +20,15 @@ struct CanonType {
     finality: Finality,
     supertype: Option<CanonicalTypeId>,
     body: CBody,
+    info: Arc<TypeInfo>,
 }
 
 struct GroupRecord {
     key: CGroup,
     members: Vec<CanonicalTypeId>,
-    refcount: u32,
+    /// Atomic so `Engine::incref_type` and non-final `Engine::decref_type` run under the
+    /// `TypeRegistry` read lock instead of serializing concurrent stores on a write lock.
+    refcount: AtomicU32,
 }
 
 /// The engine-owned canonical type registry (held behind a `RwLock`).
@@ -200,6 +205,14 @@ impl TypeRegistry {
         Some(self.types.get(id.index())?.as_ref()?.finality)
     }
 
+    /// Returns the precomputed immutable runtime metadata for `id`, or `None` if not a live type.
+    pub(crate) fn type_info(&self, id: CanonicalTypeId) -> Option<Arc<TypeInfo>> {
+        self.types
+            .get(id.index())
+            .and_then(|t| t.as_ref())
+            .map(|t| Arc::clone(&t.info))
+    }
+
     /// Number of currently-registered (live) rec groups — for leak/reclamation tests.
     pub(crate) fn live_group_count(&self) -> usize {
         self.interned.len()
@@ -257,12 +270,20 @@ impl TypeRegistry {
             });
             members.push(id);
         }
+        let supers: Vec<Option<CanonicalTypeId>> = key
+            .iter()
+            .map(|ct| ct.supertype.as_ref().map(|r| resolve(r, &members)))
+            .collect();
         for (pos, ct) in key.iter().enumerate() {
+            let body = resolve_body(&ct.body, &members);
+            let supertypes = self.ancestor_chain(supers[pos], &members, &supers);
+            let info = Arc::new(TypeInfo::from_cbody(&body, supertypes));
             self.types[members[pos].index()] = Some(CanonType {
                 kind: body_kind(&ct.body),
                 finality: ct.finality,
-                supertype: ct.supertype.as_ref().map(|r| resolve(r, &members)),
-                body: resolve_body(&ct.body, &members),
+                supertype: supers[pos],
+                body,
+                info,
             });
             self.type_to_group[members[pos].index()] = Some(g);
         }
@@ -275,10 +296,39 @@ impl TypeRegistry {
         self.groups[g.index()] = Some(GroupRecord {
             key: key.clone(),
             members,
-            refcount: 1,
+            refcount: AtomicU32::new(1),
         });
         self.interned.insert(key, g);
         g
+    }
+
+    /// Walks the strict supertype chain `[parent, grandparent, ...]` for a newly interned member.
+    fn ancestor_chain(
+        &self,
+        first: Option<CanonicalTypeId>,
+        members: &[CanonicalTypeId],
+        group_supers: &[Option<CanonicalTypeId>],
+    ) -> Arc<[CanonicalTypeId]> {
+        let Some(start) = first else {
+            return Arc::from([]);
+        };
+        let mut chain = Vec::new();
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            if chain.contains(&id) {
+                break;
+            }
+            chain.push(id);
+            cur = if let Some(pos) = members.iter().position(|&m| m == id) {
+                group_supers[pos]
+            } else {
+                self.types
+                    .get(id.index())
+                    .and_then(|ty| ty.as_ref())
+                    .and_then(|ty| ty.supertype)
+            };
+        }
+        chain.into()
     }
 
     pub(crate) fn incref_group(&mut self, g: GroupId) {
@@ -287,8 +337,8 @@ impl TypeRegistry {
             .get_mut(g.index())
             .and_then(Option::as_mut)
             .expect("type owner must reference a live group");
-        record.refcount = record
-            .refcount
+        let count = record.refcount.get_mut();
+        *count = count
             .checked_add(1)
             .expect("type group reference count overflow");
     }
@@ -303,11 +353,11 @@ impl TypeRegistry {
                 .get_mut(g.index())
                 .and_then(Option::as_mut)
                 .expect("type owner must release a live group");
-            rec.refcount = rec
-                .refcount
+            let count = rec.refcount.get_mut();
+            *count = count
                 .checked_sub(1)
                 .expect("type group reference count underflow");
-            if rec.refcount > 0 {
+            if *count > 0 {
                 continue;
             }
             let rec = self.groups[g.index()].take().expect("present");
@@ -326,12 +376,40 @@ impl TypeRegistry {
         }
     }
 
-    /// Adds a registration to the group owning `id` (a handle was cloned / materialized).
-    pub(crate) fn incref_type(&mut self, id: CanonicalTypeId) {
+    /// Adds a registration under a shared read lock (caller holds a live handle to `id`).
+    pub(crate) fn incref_type_shared(&self, id: CanonicalTypeId) {
         let g = self
             .group_of(id)
             .expect("type handle must reference a live canonical type");
-        self.incref_group(g);
+        let record = self
+            .groups
+            .get(g.index())
+            .and_then(Option::as_ref)
+            .expect("type owner must reference a live group");
+        record
+            .refcount
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
+            .expect("type group reference count overflow");
+    }
+
+    /// Fast-path decrement under a shared read lock. Returns `true` when `refcount > 1` was
+    /// decremented in place; returns `false` when `refcount == 1` so the caller acquires the write
+    /// lock to run [`decref_type`](Self::decref_type) and reclaim if still final.
+    pub(crate) fn try_decref_type_shared(&self, id: CanonicalTypeId) -> bool {
+        let g = self
+            .group_of(id)
+            .expect("type handle must reference a live canonical type");
+        let record = self
+            .groups
+            .get(g.index())
+            .and_then(Option::as_ref)
+            .expect("type owner must reference a live group");
+        record
+            .refcount
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c > 1).then_some(c - 1)
+            })
+            .is_ok()
     }
 
     /// Removes a registration from the group owning `id` (a handle was dropped).

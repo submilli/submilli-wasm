@@ -205,6 +205,14 @@ impl<S: AsContextMut> Drop for RootScope<S> {
     }
 }
 
+impl<T: 'static> RootScope<&mut crate::func::Caller<'_, T>> {
+    /// Reborrows the wrapped [`Caller`](crate::Caller) for operations inside this scope without
+    /// exposing `&mut S` (which would allow swapping stores and breaking LIFO root unwinding).
+    pub fn caller(&mut self) -> crate::func::Caller<'_, T> {
+        self.store.reborrow()
+    }
+}
+
 impl<S: AsContextMut> AsContext for RootScope<S> {
     type Data = S::Data;
 

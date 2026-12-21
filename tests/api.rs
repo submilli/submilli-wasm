@@ -346,6 +346,55 @@ fn epoch_suspension_charges_fuel_once() {
     assert_eq!(*err.downcast_ref::<Trap>().unwrap(), Trap::OutOfFuel);
 }
 
+#[test]
+fn check_epoch_deadline_interrupts_and_honors_callback() {
+    let mut config = Config::new();
+    config.epoch_interruption(true);
+    let engine = Engine::new(&config).unwrap();
+    let mut store = Store::new(&engine, 0u32);
+    store.set_epoch_deadline(2);
+
+    // Before the deadline, check succeeds without running any callback.
+    store.check_epoch_deadline().unwrap();
+    engine.increment_epoch();
+    store.check_epoch_deadline().unwrap();
+
+    // Reaching the deadline traps with Interrupt when no callback is installed.
+    engine.increment_epoch();
+    let err = store.check_epoch_deadline().unwrap_err();
+    assert_eq!(*err.downcast_ref::<Trap>().unwrap(), Trap::Interrupt);
+
+    // With a callback that extends once then interrupts, check honors both outcomes.
+    store.epoch_deadline_callback(|mut ctx| {
+        *ctx.data_mut() += 1;
+        if *ctx.data() == 1 {
+            Ok(UpdateDeadline::Continue(1))
+        } else {
+            Ok(UpdateDeadline::Interrupt)
+        }
+    });
+    store.check_epoch_deadline().unwrap();
+    assert_eq!(*store.data(), 1);
+    engine.increment_epoch();
+    let err = store.check_epoch_deadline().unwrap_err();
+    assert_eq!(*err.downcast_ref::<Trap>().unwrap(), Trap::Interrupt);
+    assert_eq!(*store.data(), 2);
+
+    // A panicking epoch callback at top level must not poison the store for later calls.
+    store.epoch_deadline_callback(|mut ctx| {
+        *ctx.data_mut() += 1;
+        assert!(*ctx.data() != 3, "boom in epoch callback");
+        Ok(UpdateDeadline::Continue(1))
+    });
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = store.check_epoch_deadline();
+    }));
+    assert!(panicked.is_err());
+    // Store remains usable and the callback was reinstalled cleanly.
+    store.check_epoch_deadline().unwrap();
+    assert_eq!(*store.data(), 4);
+}
+
 // --- limits ---------------------------------------------------------------
 
 struct HostState {

@@ -3,7 +3,10 @@
 //! once per type), not per element. Scalars occupy their natural width; references occupy a
 //! 4-byte handle. The interpreter reads/writes the body through these slots (see `store::gc`).
 
-use super::{CompositeBody, IrField, IrHeap, IrStorage, IrVal};
+use std::sync::Arc;
+
+use super::keys::{CBody, CField, CHeap, CStore, CVal, CanonRef};
+use super::{AggKind, CanonicalTypeId, CompositeBody, IrField, IrHeap, IrStorage, IrVal};
 
 /// Width of a reference handle in a packed GC body (a `u32` slot/i31/arena handle).
 pub(crate) const REF_WIDTH: usize = 4;
@@ -69,6 +72,171 @@ impl Slot {
     }
 }
 
+/// Handle-free heap-type expectation stored on [`TypeInfo`] for lock-free host validation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeapCheck {
+    Func,
+    NoFunc,
+    Extern,
+    NoExtern,
+    Any,
+    Eq,
+    I31,
+    Struct,
+    Array,
+    Exn,
+    NoExn,
+    None,
+    Concrete(AggKind, CanonicalTypeId),
+}
+
+/// Handle-free storage expectation for a struct field or array element.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StorageCheck {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    Ref { nullable: bool, heap: HeapCheck },
+}
+
+/// Precomputed metadata for one struct field or array element.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FieldMeta {
+    pub(crate) slot: Slot,
+    pub(crate) mutable: bool,
+    pub(crate) check: StorageCheck,
+}
+
+/// Immutable per-type runtime metadata computed once at interning and cached per `Store`, so
+/// hot-path GC/host operations never contend on the shared `Engine::types` `RwLock`.
+#[derive(Clone, Debug)]
+pub(crate) struct TypeInfo {
+    pub(crate) kind: TypeInfoKind,
+    /// Strict declared supertypes `[parent, grandparent, ...]` of this canonical type.
+    supertypes: Arc<[CanonicalTypeId]>,
+}
+
+/// Per-kind payload inside [`TypeInfo`].
+#[derive(Clone, Debug)]
+pub(crate) enum TypeInfoKind {
+    Func,
+    Struct {
+        layout: Arc<StructLayout>,
+        fields: Arc<[FieldMeta]>,
+        trace: TracePlan,
+    },
+    Array {
+        layout: ArrayLayout,
+        field: FieldMeta,
+        trace: TracePlan,
+    },
+}
+
+impl TypeInfo {
+    pub(super) fn from_cbody(body: &CBody, supertypes: Arc<[CanonicalTypeId]>) -> Self {
+        let kind = match body {
+            CBody::Func(..) => TypeInfoKind::Func,
+            CBody::Struct(cfields) => {
+                let layout =
+                    StructLayout::of(cfields.iter().map(|f| |offset| cfield_slot(f, offset)));
+                let fields: Arc<[FieldMeta]> = cfields
+                    .iter()
+                    .zip(layout.fields().iter().copied())
+                    .map(|(f, slot)| FieldMeta {
+                        slot,
+                        mutable: f.mutable,
+                        check: cfield_check(f),
+                    })
+                    .collect();
+                let trace = TracePlan::from_struct(&layout);
+                TypeInfoKind::Struct {
+                    layout: Arc::new(layout),
+                    fields,
+                    trace,
+                }
+            }
+            CBody::Array(f) => {
+                let slot = cfield_slot(f, 0);
+                let layout = ArrayLayout::of(slot);
+                let field = FieldMeta {
+                    slot,
+                    mutable: f.mutable,
+                    check: cfield_check(f),
+                };
+                let trace = TracePlan::from_array(layout);
+                TypeInfoKind::Array {
+                    layout,
+                    field,
+                    trace,
+                }
+            }
+        };
+        TypeInfo { kind, supertypes }
+    }
+
+    pub(crate) fn trace_plan(&self) -> TracePlan {
+        match &self.kind {
+            TypeInfoKind::Func => TracePlan::Func,
+            TypeInfoKind::Struct { trace, .. } | TypeInfoKind::Array { trace, .. } => trace.clone(),
+        }
+    }
+
+    /// Whether `target` is a strict declared supertype of this canonical type.
+    pub(crate) fn has_supertype(&self, target: CanonicalTypeId) -> bool {
+        self.supertypes.contains(&target)
+    }
+}
+
+/// Precomputed GC trace plan for a canonical type, built once at interning so tracing skips
+/// scalar arrays in O(1), never materializes public handles, and never allocates.
+#[derive(Clone, Debug)]
+pub(crate) enum TracePlan {
+    Func,
+    Struct {
+        /// Total packed byte size of the struct body.
+        size: usize,
+        /// GC-traced reference fields (`Any`/`Extern`/`Exn`), excluding `Func` (store-lifetime).
+        refs: Arc<[(usize, RefKind)]>,
+    },
+    Array {
+        stride: usize,
+        /// `Some(kind)` for arrays of GC-traced references (`Any`/`Extern`/`Exn`); `None` for
+        /// scalars and `funcref` arrays (no element loop needed during collection).
+        elem_ref: Option<RefKind>,
+    },
+}
+
+impl TracePlan {
+    fn from_struct(s: &StructLayout) -> Self {
+        let refs: Arc<[(usize, RefKind)]> = s
+            .fields()
+            .iter()
+            .filter_map(|&slot| match slot {
+                Slot::Ref { offset, kind } if kind != RefKind::Func => Some((offset, kind)),
+                _ => None,
+            })
+            .collect();
+        TracePlan::Struct {
+            size: s.size(),
+            refs,
+        }
+    }
+
+    fn from_array(a: ArrayLayout) -> Self {
+        TracePlan::Array {
+            stride: a.stride(),
+            elem_ref: match a.elem_at(0) {
+                Slot::Ref { kind, .. } if kind != RefKind::Func => Some(kind),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// The packed byte layout of a struct or array type.
 #[derive(Clone, Debug)]
 pub(crate) enum Layout {
@@ -103,16 +271,6 @@ impl Layout {
             ))),
             CompositeBody::Array(f) => Some(Layout::Array(ArrayLayout::of(field_slot(f, 0)))),
         }
-    }
-
-    /// Builds a struct layout from public field descriptors (host-built `StructType`).
-    pub(crate) fn for_struct(fields: &[crate::value::FieldType]) -> StructLayout {
-        StructLayout::of(fields.iter().map(|f| |offset| pub_field_slot(f, offset)))
-    }
-
-    /// Builds an array layout from a public element descriptor (host-built `ArrayType`).
-    pub(crate) fn for_array(field: &crate::value::FieldType) -> ArrayLayout {
-        ArrayLayout::of(pub_field_slot(field, 0))
     }
 
     /// The struct layout, or `None` for an array.
@@ -182,6 +340,33 @@ impl ArrayLayout {
     pub(crate) fn body_size(self, len: usize) -> usize {
         len * self.stride
     }
+
+    /// Whether this array's element storage matches a packed host-slice type (`I8`, `I16`, `I64`).
+    pub(crate) fn matches_packed_storage(self, expected: &crate::value::StorageType) -> bool {
+        use crate::value::{StorageType, ValType};
+        matches!(
+            (self.elem, expected),
+            (
+                Slot::Scalar {
+                    kind: ScalarKind::I8,
+                    ..
+                },
+                StorageType::I8,
+            ) | (
+                Slot::Scalar {
+                    kind: ScalarKind::I16,
+                    ..
+                },
+                StorageType::I16,
+            ) | (
+                Slot::Scalar {
+                    kind: ScalarKind::I64,
+                    ..
+                },
+                StorageType::ValType(ValType::I64),
+            )
+        )
+    }
 }
 
 fn field_slot(f: &IrField, offset: usize) -> Slot {
@@ -226,55 +411,92 @@ fn ref_kind(heap: &IrHeap) -> RefKind {
     }
 }
 
-/// Maps a public `FieldType` (host descriptor) to a slot at `offset`.
-fn pub_field_slot(f: &crate::value::FieldType, offset: usize) -> Slot {
-    use crate::value::StorageType;
-    match f.element_type() {
-        StorageType::I8 => Slot::Scalar {
-            offset,
-            kind: ScalarKind::I8,
-        },
-        StorageType::I16 => Slot::Scalar {
-            offset,
-            kind: ScalarKind::I16,
-        },
-        StorageType::ValType(v) => pub_val_slot(v, offset),
+fn with_offset(slot: Slot, offset: usize) -> Slot {
+    match slot {
+        Slot::Scalar { kind, .. } => Slot::Scalar { offset, kind },
+        Slot::Ref { kind, .. } => Slot::Ref { offset, kind },
     }
 }
 
-fn pub_val_slot(v: &crate::value::ValType, offset: usize) -> Slot {
-    use crate::value::ValType;
+fn cfield_slot(f: &CField, offset: usize) -> Slot {
+    match &f.storage {
+        CStore::Packed(0) => Slot::Scalar {
+            offset,
+            kind: ScalarKind::I8,
+        },
+        CStore::Packed(_) => Slot::Scalar {
+            offset,
+            kind: ScalarKind::I16,
+        },
+        CStore::Val(v) => cval_slot(v, offset),
+    }
+}
+
+fn cval_slot(v: &CVal, offset: usize) -> Slot {
     let kind = match v {
-        ValType::I32 => ScalarKind::I32,
-        ValType::I64 => ScalarKind::I64,
-        ValType::F32 => ScalarKind::F32,
-        ValType::F64 => ScalarKind::F64,
-        ValType::V128 => ScalarKind::V128,
-        ValType::Ref(rt) => {
+        CVal::Num(0) => ScalarKind::I32,
+        CVal::Num(1) => ScalarKind::I64,
+        CVal::Num(2) => ScalarKind::F32,
+        CVal::Num(3) => ScalarKind::F64,
+        CVal::Num(_) => ScalarKind::V128,
+        CVal::Ref(_, heap) => {
             return Slot::Ref {
                 offset,
-                kind: pub_ref_kind(rt.heap_type()),
+                kind: cheap_ref_kind(heap),
             }
         }
     };
     Slot::Scalar { offset, kind }
 }
 
-/// The reference hierarchy of a public heap type (mirrors `ref_kind` over `IrHeap`).
-fn pub_ref_kind(heap: &crate::value::HeapType) -> RefKind {
-    use crate::value::HeapType as H;
+/// The reference hierarchy of a canonical heap type (mirrors `ref_kind` / `abs_decode`).
+fn cheap_ref_kind(heap: &CHeap) -> RefKind {
     match heap {
-        H::Func | H::NoFunc | H::ConcreteFunc(_) => RefKind::Func,
-        H::Extern | H::NoExtern => RefKind::Extern,
-        H::Exn | H::NoExn => RefKind::Exn,
-        _ => RefKind::Any,
+        CHeap::Abs(0 | 1) | CHeap::Concrete(AggKind::Func, _) => RefKind::Func,
+        CHeap::Abs(2 | 3) => RefKind::Extern,
+        CHeap::Abs(9 | 10) => RefKind::Exn,
+        CHeap::Abs(_) | CHeap::Concrete(AggKind::Struct | AggKind::Array, _) => RefKind::Any,
     }
 }
 
-fn with_offset(slot: Slot, offset: usize) -> Slot {
-    match slot {
-        Slot::Scalar { kind, .. } => Slot::Scalar { offset, kind },
-        Slot::Ref { kind, .. } => Slot::Ref { offset, kind },
+fn cfield_check(f: &CField) -> StorageCheck {
+    match &f.storage {
+        CStore::Packed(0) => StorageCheck::I8,
+        CStore::Packed(_) => StorageCheck::I16,
+        CStore::Val(v) => cval_check(v),
+    }
+}
+
+fn cval_check(v: &CVal) -> StorageCheck {
+    match v {
+        CVal::Num(0) => StorageCheck::I32,
+        CVal::Num(1) => StorageCheck::I64,
+        CVal::Num(2) => StorageCheck::F32,
+        CVal::Num(3) => StorageCheck::F64,
+        CVal::Num(_) => StorageCheck::V128,
+        CVal::Ref(nullable, heap) => StorageCheck::Ref {
+            nullable: *nullable,
+            heap: cheap_check(heap),
+        },
+    }
+}
+
+fn cheap_check(heap: &CHeap) -> HeapCheck {
+    match heap {
+        CHeap::Abs(0) => HeapCheck::Func,
+        CHeap::Abs(1) => HeapCheck::NoFunc,
+        CHeap::Abs(2) => HeapCheck::Extern,
+        CHeap::Abs(3) => HeapCheck::NoExtern,
+        CHeap::Abs(4) => HeapCheck::Any,
+        CHeap::Abs(5) => HeapCheck::Eq,
+        CHeap::Abs(6) => HeapCheck::I31,
+        CHeap::Abs(7) => HeapCheck::Struct,
+        CHeap::Abs(8) => HeapCheck::Array,
+        CHeap::Abs(9) => HeapCheck::Exn,
+        CHeap::Abs(10) => HeapCheck::NoExn,
+        CHeap::Abs(_) => HeapCheck::None,
+        CHeap::Concrete(kind, CanonRef::Canon(id)) => HeapCheck::Concrete(*kind, *id),
+        CHeap::Concrete(_, CanonRef::Rel(_)) => unreachable!("resolved body carries only Canon"),
     }
 }
 

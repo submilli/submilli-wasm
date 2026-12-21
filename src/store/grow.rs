@@ -132,30 +132,67 @@ impl<T: 'static> Store<T> {
         Ok(None)
     }
 
-    /// Grows the store's GC reservation to `target` bytes, consulting the limiter. The GC heap is
-    /// accounted like a memory (as in wasmtime) but has **no declared maximum** — that argument is
-    /// `None`; the limiter is the sole growth bound. A denial traps (guest GC allocation has no
-    /// soft-fail path). Updates the engine-wide committed-bytes counter that drives the GC-pressure
-    /// axis. The reservation flow only calls this when `target` exceeds the current reservation.
+    /// Grows the store's GC reservation toward `target` bytes, consulting the limiter. If a
+    /// geometric step exceeds the limiter's remaining headroom, halves the excess down to the
+    /// minimum required floor (`max(used + bytes_needed, current + 1)`). A denial traps with
+    /// `GcHeapOutOfMemory`.
     pub(crate) fn grow_gc_reservation(&mut self, target: usize, bytes_needed: u64) -> Result<()> {
+        let charge = usize::try_from(bytes_needed).unwrap_or(usize::MAX);
+        let Some(need) = self.inner.gc.used_plus(charge) else {
+            return Err(crate::gc::GcHeapOutOfMemory::new((), bytes_needed).into());
+        };
         let current = self.inner.gc.reserved();
         if target <= current {
             return Ok(());
         }
-        // A limiter is the sole bound when installed (the GC heap may grow past the abort cap);
-        // with no limiter, the abort-safety cap is the bound (the no-limiter finite ceiling).
-        let allowed = match self.with_sync_limiter(|l| l.memory_growing(current, target, None))? {
-            Some(decision) => decision?,
-            None => target <= super::gc::ABORT_SAFETY_CAP,
-        };
-        if !allowed {
-            // Matches wasmtime: a GC allocation the heap can't grow to satisfy is `GcHeapOutOfMemory`,
-            // not a generic `AllocationTooLarge` trap.
-            return Err(crate::gc::GcHeapOutOfMemory::new((), bytes_needed).into());
+        let floor = need.max(current.saturating_add(1));
+        if let Some(granted_target) = self.request_gc_growth(current, target, floor)? {
+            let granted = self.inner.gc.grant(granted_target);
+            self.inner.engine().add_gc_committed(granted);
+            return Ok(());
         }
-        let granted = self.inner.gc.grant(target);
-        self.inner.engine().add_gc_committed(granted);
+        Err(crate::gc::GcHeapOutOfMemory::new((), bytes_needed).into())
+    }
+
+    /// Opportunistically grows the GC reservation toward `target` after a high-survival
+    /// collection when the pending allocation already fits. Ignores limiter denials so tight
+    /// caps never OOM prematurely.
+    pub(crate) fn grow_gc_reservation_opportunistic(&mut self, target: usize) -> Result<()> {
+        let current = self.inner.gc.reserved();
+        let floor = current.saturating_add(super::gc::RESERVE_BATCH);
+        if target < floor {
+            return Ok(());
+        }
+        if let Some(granted_target) = self.request_gc_growth(current, target, floor)? {
+            let granted = self.inner.gc.grant(granted_target);
+            self.inner.engine().add_gc_committed(granted);
+        }
         Ok(())
+    }
+
+    /// Asks the sync limiter (or abort-safety cap when none is installed) to grow from `current`
+    /// toward `target`, halving down to `floor` if a large geometric step is denied.
+    fn request_gc_growth(
+        &mut self,
+        current: usize,
+        target: usize,
+        floor: usize,
+    ) -> Result<Option<usize>> {
+        let mut attempt = target.max(floor);
+        loop {
+            let allowed =
+                match self.with_sync_limiter(|l| l.memory_growing(current, attempt, None))? {
+                    Some(decision) => decision?,
+                    None => attempt <= super::gc::ABORT_SAFETY_CAP,
+                };
+            if allowed {
+                return Ok(Some(attempt));
+            }
+            if attempt <= floor {
+                return Ok(None);
+            }
+            attempt = next_growth_attempt(attempt, floor);
+        }
     }
 
     /// Ensures the GC heap can hold a `charge`-byte **host-built** object (`StructRef`/`ArrayRef::new`):
@@ -172,19 +209,26 @@ impl<T: 'static> Store<T> {
         if self.inner.gc.fits(charge) {
             return Ok(());
         }
-        if !self
-            .inner
-            .gc
-            .is_free_grant(self.inner.gc.desired_reservation(charge))
+        let mut collected = false;
+        if self.inner.gc.byte_size() > 0
+            && !self
+                .inner
+                .gc
+                .is_free_grant(self.inner.gc.desired_reservation(charge))
             && self.inner.gc.is_collecting()
         {
             // The guest's operands live on the parked execution (this runs inside a host call);
             // seed the collection from there so they survive (#27g).
             let roots = self.inner.exec_roots()?;
             self.inner.gc_collect(&roots)?;
-            if self.inner.gc.fits(charge) {
+            collected = true;
+            if self.inner.gc.fits(charge) && !self.inner.gc.should_grow_after_collect() {
                 return Ok(());
             }
+        }
+        if collected && self.inner.gc.fits(charge) {
+            let target = self.inner.gc.desired_growth_target(charge);
+            return self.grow_gc_reservation_opportunistic(target);
         }
         let target = self.inner.gc.desired_reservation(charge);
         if self.inner.gc.is_free_grant(target) {
@@ -351,17 +395,24 @@ impl<T: 'static> Store<T> {
         if self.inner.gc.fits(charge) {
             return Ok(());
         }
-        if !self
-            .inner
-            .gc
-            .is_free_grant(self.inner.gc.desired_reservation(charge))
+        let mut collected = false;
+        if self.inner.gc.byte_size() > 0
+            && !self
+                .inner
+                .gc
+                .is_free_grant(self.inner.gc.desired_reservation(charge))
             && self.inner.gc.is_collecting()
         {
             let roots = self.inner.exec_roots()?;
             self.inner.gc_collect(&roots)?;
-            if self.inner.gc.fits(charge) {
+            collected = true;
+            if self.inner.gc.fits(charge) && !self.inner.gc.should_grow_after_collect() {
                 return Ok(());
             }
+        }
+        if collected && self.inner.gc.fits(charge) {
+            let target = self.inner.gc.desired_growth_target(charge);
+            return self.grow_gc_reservation_opportunistic_async(target).await;
         }
         let target = self.inner.gc.desired_reservation(charge);
         if self.inner.gc.is_free_grant(target) {
@@ -369,24 +420,75 @@ impl<T: 'static> Store<T> {
             self.inner.engine().add_gc_committed(granted);
             return Ok(());
         }
+        self.grow_gc_reservation_async(target, charge).await
+    }
 
+    async fn grow_gc_reservation_opportunistic_async(&mut self, target: usize) -> Result<()> {
         let current = self.inner.gc.reserved();
-        let allowed = match &mut self.limiter {
-            None => target <= super::gc::ABORT_SAFETY_CAP,
-            Some(ResourceLimiterInner::Sync(l)) => {
-                l(&mut self.data).memory_growing(current, target, None)?
-            }
-            Some(ResourceLimiterInner::Async(l)) => {
-                l(&mut self.data)
-                    .memory_growing(current, target, None)
-                    .await?
-            }
-        };
-        if !allowed {
-            return Err(crate::gc::GcHeapOutOfMemory::new((), charge as u64).into());
+        let floor = current.saturating_add(super::gc::RESERVE_BATCH);
+        if target < floor {
+            return Ok(());
         }
-        let granted = self.inner.gc.grant(target);
-        self.inner.engine().add_gc_committed(granted);
+        if let Some(granted_target) = self.request_gc_growth_async(current, target, floor).await? {
+            let granted = self.inner.gc.grant(granted_target);
+            self.inner.engine().add_gc_committed(granted);
+        }
         Ok(())
+    }
+
+    async fn grow_gc_reservation_async(&mut self, target: usize, charge: usize) -> Result<()> {
+        let Some(need) = self.inner.gc.used_plus(charge) else {
+            return Err(crate::gc::GcHeapOutOfMemory::new((), charge as u64).into());
+        };
+        let current = self.inner.gc.reserved();
+        if target <= current {
+            return Ok(());
+        }
+        let floor = need.max(current.saturating_add(1));
+        if let Some(granted_target) = self.request_gc_growth_async(current, target, floor).await? {
+            let granted = self.inner.gc.grant(granted_target);
+            self.inner.engine().add_gc_committed(granted);
+            return Ok(());
+        }
+        Err(crate::gc::GcHeapOutOfMemory::new((), charge as u64).into())
+    }
+
+    async fn request_gc_growth_async(
+        &mut self,
+        current: usize,
+        target: usize,
+        floor: usize,
+    ) -> Result<Option<usize>> {
+        let mut attempt = target.max(floor);
+        loop {
+            let allowed = match &mut self.limiter {
+                None => attempt <= super::gc::ABORT_SAFETY_CAP,
+                Some(ResourceLimiterInner::Sync(l)) => {
+                    l(&mut self.data).memory_growing(current, attempt, None)?
+                }
+                Some(ResourceLimiterInner::Async(l)) => {
+                    l(&mut self.data)
+                        .memory_growing(current, attempt, None)
+                        .await?
+                }
+            };
+            if allowed {
+                return Ok(Some(attempt));
+            }
+            if attempt <= floor {
+                return Ok(None);
+            }
+            attempt = next_growth_attempt(attempt, floor);
+        }
+    }
+}
+
+/// Halves the headroom above `floor`, jumping straight to `floor` once within `RESERVE_BATCH`.
+fn next_growth_attempt(attempt: usize, floor: usize) -> usize {
+    let excess = attempt - floor;
+    if excess <= super::gc::RESERVE_BATCH {
+        floor
+    } else {
+        floor + excess / 2
     }
 }
