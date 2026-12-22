@@ -411,9 +411,18 @@ impl StoreInner {
         inserted
     }
 
-    /// Rolls back a pin newly acquired for an allocation that did not commit.
+    /// Rolls back a pin newly acquired for an allocation that did not commit, and evicts any
+    /// cached metadata for `id` so a recycled canonical type id cannot collide with it.
     pub(crate) fn unpin_gc_type(&mut self, id: CanonicalTypeId) {
-        if self.gc_host_alloc_types.remove(&id) {
+        if self.gc_host_alloc_types.remove(id) {
+            let mut cache = self
+                .type_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = cache.types.get_mut(id.index()) {
+                *slot = None;
+            }
+            drop(cache);
             self.engine().decref_type(id);
         }
     }
@@ -469,5 +478,127 @@ impl StoreInner {
 
     pub(crate) fn gc_object_mut(&mut self, index: u32) -> Option<&mut GcObject> {
         self.gc.get_mut(index)
+    }
+
+    /// Populates the per-store cache on a miss for a canonical type pinned in this store.
+    fn load_type_info(
+        &self,
+        id: CanonicalTypeId,
+    ) -> Option<std::sync::Arc<crate::canon::TypeInfo>> {
+        let info = self.engine().type_info(id)?;
+        let idx = id.index();
+        let mut cache = self
+            .type_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.types.len() <= idx {
+            cache.types.resize(idx + 1, None);
+        }
+        cache.types[idx] = Some(std::sync::Arc::clone(&info));
+        Some(info)
+    }
+
+    /// Runs `f` on the cached immutable metadata for `id` without cloning `TypeInfo`.
+    /// Hits the shared `Engine::types` read lock at most once per distinct type per store.
+    fn with_type_info<R>(
+        &self,
+        id: CanonicalTypeId,
+        f: impl FnOnce(&crate::canon::TypeInfo) -> R,
+    ) -> Option<R> {
+        let idx = id.index();
+        {
+            let cache = self
+                .type_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(info) = cache.types.get(idx).and_then(Option::as_deref) {
+                return Some(f(info));
+            }
+        }
+        let info = self.load_type_info(id)?;
+        Some(f(&info))
+    }
+
+    /// Cached runtime metadata for a canonical type pinned by a live object/module in this store.
+    pub(crate) fn type_info(
+        &self,
+        id: CanonicalTypeId,
+    ) -> Option<std::sync::Arc<crate::canon::TypeInfo>> {
+        self.with_type_info(id, |_| ())?;
+        let cache = self
+            .type_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .types
+            .get(id.index())
+            .and_then(Option::as_ref)
+            .map(std::sync::Arc::clone)
+    }
+
+    /// Cached field metadata for a single field of a live struct type (`Copy`, zero clones).
+    pub(crate) fn struct_field_meta(
+        &self,
+        id: CanonicalTypeId,
+        index: usize,
+    ) -> crate::Result<Option<crate::canon::FieldMeta>> {
+        self.with_type_info(id, |info| match &info.kind {
+            crate::canon::TypeInfoKind::Struct { fields, .. } => Some(fields.get(index).copied()),
+            _ => None,
+        })
+        .flatten()
+        .ok_or_else(|| crate::Error::msg("not a live struct type"))
+    }
+
+    /// Cached packed field slot for a live struct object's canonical type (`Copy`, zero clones).
+    pub(crate) fn struct_field_slot(
+        &self,
+        id: CanonicalTypeId,
+        index: usize,
+    ) -> crate::Result<Option<crate::canon::Slot>> {
+        self.with_type_info(id, |info| match &info.kind {
+            crate::canon::TypeInfoKind::Struct { layout, .. } => Some(layout.field(index)),
+            _ => None,
+        })
+        .flatten()
+        .ok_or_else(|| crate::Error::msg("not a live struct type"))
+    }
+
+    /// Cached array layout and element metadata for a live array type (`Copy`, zero clones).
+    pub(crate) fn array_type_info(
+        &self,
+        id: CanonicalTypeId,
+    ) -> crate::Result<(crate::canon::ArrayLayout, crate::canon::FieldMeta)> {
+        self.with_type_info(id, |info| match &info.kind {
+            crate::canon::TypeInfoKind::Array { layout, field, .. } => Some((*layout, *field)),
+            _ => None,
+        })
+        .flatten()
+        .ok_or_else(|| crate::Error::msg("not a live array type"))
+    }
+
+    /// Cached `(ArrayLayout, mutable)` for a live array object's canonical type (`Copy`).
+    pub(crate) fn array_layout_info(
+        &self,
+        id: CanonicalTypeId,
+    ) -> crate::Result<(crate::canon::ArrayLayout, bool)> {
+        let (layout, field) = self.array_type_info(id)?;
+        Ok((layout, field.mutable))
+    }
+
+    /// Subtype check for a live object/function's canonical type `actual` against any `target`.
+    /// Because `actual` pins its entire ancestor chain for the store's lifetime, checking
+    /// `TypeInfo::has_supertype` is sound even when `target` is an unpinned host handle and avoids
+    /// touching `Engine::types` after `actual` is cached.
+    pub(crate) fn object_is_subtype(
+        &self,
+        actual: CanonicalTypeId,
+        target: CanonicalTypeId,
+    ) -> bool {
+        if actual == target {
+            return true;
+        }
+        self.with_type_info(actual, |info| info.has_supertype(target))
+            .unwrap_or(false)
     }
 }

@@ -47,13 +47,29 @@ impl Execution {
         if inner.gc.fits(charge) {
             return Ok(None);
         }
-        // Only collect when the growth we'd need exceeds the free budget (the limiter-gated path).
-        if !inner.gc.is_free_grant(inner.gc.desired_reservation(charge)) && inner.gc.is_collecting()
+        let mut collected = false;
+        // Only collect when there are live bytes and the growth exceeds the free budget.
+        if inner.gc.byte_size() > 0
+            && !inner.gc.is_free_grant(inner.gc.desired_reservation(charge))
+            && inner.gc.is_collecting()
         {
             self.gc_collect_now(inner)?;
-            if inner.gc.fits(charge) {
+            collected = true;
+            if inner.gc.fits(charge) && !inner.gc.should_grow_after_collect() {
                 return Ok(None);
             }
+        }
+        if collected && inner.gc.fits(charge) {
+            let reserved_target = inner.gc.desired_growth_target(charge);
+            if reserved_target <= inner.gc.reserved() {
+                return Ok(None);
+            }
+            return Ok(Some(StepOutcome::GcGrow {
+                reserved_target,
+                bytes_needed: charge as u64,
+                opportunistic: true,
+                return_ip: ip,
+            }));
         }
         // Recompute after a possible collection (which may have lowered `used`, hence the target).
         let reserved_target = inner.gc.desired_reservation(charge);
@@ -65,6 +81,7 @@ impl Execution {
         Ok(Some(StepOutcome::GcGrow {
             reserved_target,
             bytes_needed: charge as u64,
+            opportunistic: false,
             return_ip: ip,
         }))
     }

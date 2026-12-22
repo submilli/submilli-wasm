@@ -155,10 +155,12 @@ fn header(type_id: CanonicalTypeId, kind: ObjKind) -> GcHeader {
     GcHeader { type_id, kind }
 }
 
-/// Initial reservation-growth step. The step **doubles** each grow (so the heap ramps up quickly)
-/// but is **capped at the store's `gc_heap_reservation`** (floored at this batch), so a large heap
-/// grows in bounded linear chunks rather than doubling its whole footprint. ARCHITECTURE §14.
-const RESERVE_BATCH: usize = 64 * 1024;
+/// Initial reservation-growth step and minimum headroom floor for GC heap growth.
+pub(crate) const RESERVE_BATCH: usize = 64 * 1024;
+
+/// Maximum single reservation-growth step so a large heap grows in bounded chunks rather than
+/// doubling without limit when approaching a tenant's memory cap.
+const MAX_GROW_STEP: usize = 8 * 1024 * 1024;
 
 /// The store's managed-object heap (handle table). A `Rooted<AnyRef>` whose handle decodes to
 /// `Slot(i)` indexes `slots[i]`. Guest allocation draws a byte budget (`reserved`) from the limiter,
@@ -180,11 +182,8 @@ pub(crate) struct GcHeap {
     /// total tracks this). Growth ≤ `reservation` skips the limiter; beyond it is limiter-gated.
     reserved: usize,
     /// Pre-authorized free budget (`Config::gc_heap_reservation`): reservation growth up to here
-    /// skips the limiter, and it caps a single growth step.
+    /// skips the limiter.
     reservation: usize,
-    /// The next reservation-growth step: starts at [`RESERVE_BATCH`], doubles each grow, capped at
-    /// `max(reservation, RESERVE_BATCH)`.
-    next_grow: usize,
     /// Mark bitmap (1 bit per slot), used only during a collection: the mark phase sets a slot's
     /// bit, sweep frees the live slots whose bit is clear, then the bitmap is cleared. Out of the
     /// object header so "clear all marks" is a `memset` and the scan is sequential, not pointer-
@@ -192,6 +191,8 @@ pub(crate) struct GcHeap {
     marks: Vec<u64>,
     /// Whether a tracing collector runs (`Collector::Auto`/`MarkSweep`); `false` = allocate-only.
     collecting: bool,
+    /// Total mark-sweep collections executed on this heap (for tests / introspection).
+    collections: u64,
 }
 
 impl GcHeap {
@@ -200,9 +201,9 @@ impl GcHeap {
         self.used
     }
 
-    /// Creates a heap with the store's pre-authorized `reservation` (free budget + growth-step cap).
-    /// The real growth bound beyond it is the limiter; `collecting` selects tracing (mark-sweep) vs.
-    /// allocate-only (null) behavior.
+    /// Creates a heap with the store's pre-authorized `reservation` (free budget). The real growth
+    /// bound beyond it is the limiter; `collecting` selects tracing (mark-sweep) vs. allocate-only
+    /// (null) behavior.
     pub(crate) fn new(collecting: bool, reservation: usize) -> Self {
         GcHeap {
             slots: Vec::new(),
@@ -213,13 +214,31 @@ impl GcHeap {
             reserved: 0,
             // The free budget skips the limiter, so bound it by the abort cap for OOM-safety.
             reservation: reservation.min(ABORT_SAFETY_CAP),
-            next_grow: RESERVE_BATCH,
             collecting,
+            collections: 0,
         }
     }
 
     pub(crate) fn is_collecting(&self) -> bool {
         self.collecting
+    }
+
+    pub(crate) fn record_collection(&mut self) {
+        self.collections = self.collections.saturating_add(1);
+    }
+
+    pub(crate) fn collection_count(&self) -> u64 {
+        self.collections
+    }
+
+    pub(crate) fn used_plus(&self, size: usize) -> Option<usize> {
+        self.used.checked_add(size)
+    }
+
+    /// Whether post-collection live occupancy exceeds 75% of the current reservation, meaning a
+    /// loop churning temporaries would soon re-trigger a full collection without headroom growth.
+    pub(crate) fn should_grow_after_collect(&self) -> bool {
+        self.used.saturating_mul(4) > self.reserved.saturating_mul(3)
     }
 
     /// Charges/credits externref/exn-arena bytes against `used` so those arenas share the GC heap's
@@ -269,24 +288,38 @@ impl GcHeap {
             .is_some_and(|n| n <= self.unreserved_ceiling())
     }
 
-    /// The new (absolute) reservation for an allocation of `size` that doesn't fit: one growth step
-    /// (`next_grow`) beyond the current reservation, but at least enough to hold `used + size`. The
-    /// step doubles only up to the reservation (linear chunks for a large heap). **Not** abort-cap
-    /// bounded — the limiter decides the bound (`grow_gc_reservation` applies the cap limiter-less).
-    pub(crate) fn desired_reservation(&self, size: usize) -> usize {
+    /// Unclamped geometric target for an allocation of `size` (doubling from `RESERVE_BATCH`,
+    /// capped at `+MAX_GROW_STEP` per step). Used directly for post-collection high-survival
+    /// growth so live heaps in `(75%, 100%]` of a non-zero `reservation` still grow past it.
+    pub(crate) fn desired_growth_target(&self, size: usize) -> usize {
         let need = self.used.saturating_add(size);
-        self.reserved.saturating_add(self.next_grow).max(need)
+        need.saturating_mul(2)
+            .min(need.saturating_add(MAX_GROW_STEP))
+            .max(RESERVE_BATCH)
+            .max(need)
     }
 
-    /// Records a reservation growth to `target` bytes (absolute), advancing the growth step
-    /// (doubled, capped at `max(reservation, RESERVE_BATCH)`). Returns the bytes actually added (for
-    /// the engine-wide committed-bytes accounting). The caller (`grow_gc_reservation` or the free
-    /// path) has already bounded `target` against the limiter or the abort cap.
+    /// The new (absolute) reservation for an allocation of `size`: geometric growth relative to
+    /// `used + size` so live heaps scale in O(log N) collections even when `reservation == 0`.
+    /// While `used + size` still fits within the free `reservation`, clamps to `self.reservation`
+    /// so the free budget is never prematurely exceeded. **Not** abort-cap bounded — the limiter
+    /// decides the bound.
+    pub(crate) fn desired_reservation(&self, size: usize) -> usize {
+        let need = self.used.saturating_add(size);
+        let target = self.desired_growth_target(size);
+        if self.is_free_grant(need) {
+            target.min(self.reservation)
+        } else {
+            target
+        }
+    }
+
+    /// Records a reservation growth to `target` bytes (absolute). Returns the bytes actually added
+    /// (for the engine-wide committed-bytes accounting). The caller (`grow_gc_reservation` or the
+    /// free path) has already bounded `target` against the limiter or the abort cap.
     pub(crate) fn grant(&mut self, target: usize) -> usize {
         let old = self.reserved;
-        self.reserved = target;
-        let step_cap = self.reservation.max(RESERVE_BATCH);
-        self.next_grow = self.next_grow.saturating_mul(2).min(step_cap);
+        self.reserved = target.max(old);
         self.reserved.saturating_sub(old)
     }
 

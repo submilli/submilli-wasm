@@ -1,20 +1,20 @@
 //! Lifecycle for directly-invoked sync and async host functions.
 
-use super::{default_results, validate_results, Caller};
-use crate::store::{AsContextMut, FuelStep, Store, StoreInner, UpdateDeadline};
+use super::{validate_results, Caller};
+use crate::store::{AsContextMut, FuelStep, HostSig, Store, StoreInner, UpdateDeadline};
 use crate::trap::Trap;
-use crate::value::{ExnRef, FuncType, Rooted, Val, ValType};
+use crate::value::{ExnRef, Rooted, Val, ValType};
 use crate::Result;
 
 pub(super) fn call_direct_host<S: AsContextMut>(
     store: &mut S,
     host_index: u32,
     params: &[Val],
-    ty: &FuncType,
+    sig: &HostSig,
 ) -> Result<Vec<Val>> {
     preflight_direct_call(store.as_context_mut().inner_mut())?;
     let cb = store.as_context_mut().store_mut().host_funcs[host_index as usize].clone();
-    let mut out = default_results(ty);
+    let mut out = sig.result_defaults.to_vec();
     let boundary = DirectCallBoundary::capture(store.as_context().inner());
     let outcome = match crate::exec::guard::catch_host(|| {
         cb(Caller::new(store.as_context_mut(), None), params, &mut out)
@@ -30,12 +30,11 @@ pub(super) fn call_direct_host<S: AsContextMut>(
         .as_context_mut()
         .inner_mut()
         .recover_cancelled_async_calls();
-    let result_types: Vec<_> = ty.results().collect();
     finish_direct_host_call(
         store.as_context_mut().inner_mut(),
         boundary,
         out,
-        &result_types,
+        &sig.results,
         outcome,
     )
 }

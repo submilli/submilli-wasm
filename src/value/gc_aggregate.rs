@@ -3,14 +3,16 @@
 //! `AnyRef`) and the shared heap-slot helpers live there.
 
 use core::ops::Range;
+use std::sync::Arc;
 
-use crate::canon::{ArrayLayout, Layout, RefKind, StructLayout};
+use crate::canon::{ArrayLayout, FieldMeta, RefKind, StructLayout, TypeInfoKind};
 use crate::store::{
     anyref_handle_slot, read_slot, slot_accepts, write_slot, AsContext, AsContextMut, GcObject,
     StoreInner,
 };
-use crate::value::gc_type::{ArrayType, FieldType, StorageType, StructType};
-use crate::value::{Mutability, Val};
+use crate::value::gc_type::{ArrayType, StorageType, StructType};
+use crate::value::Val;
+use crate::value_match::storage_check_matches;
 use crate::{Error, Result};
 
 use super::gc_ref::{gc_object, AnyRef, Rooted};
@@ -32,13 +34,15 @@ pub struct StructRef {
 }
 
 /// Pre-allocation handle for [`StructRef::new`]: holds the `StructType` (a registration, so the
-/// type stays alive until allocation) plus its cached packed layout (amortizing the lookup —
+/// type stays alive until allocation) plus its cached packed layout and handle-free field metadata
+/// (amortizing the registry lookup and avoiding per-allocation type-handle materialization —
 /// wasmtime's `*Pre` purpose).
 #[derive(Debug)]
 pub struct StructRefPre {
     store: u64,
     ty: StructType,
-    layout: StructLayout,
+    layout: Arc<StructLayout>,
+    fields: Arc<[FieldMeta]>,
 }
 
 impl StructRefPre {
@@ -48,11 +52,18 @@ impl StructRefPre {
             ty.engine().same(ctx.engine()),
             "GC type used with a store from a different engine"
         );
-        let fields: Vec<_> = ty.fields().collect();
+        let info = ctx.engine().type_info(ty.canonical_id());
+        let (layout, fields) = match info.as_deref().map(|i| &i.kind) {
+            Some(TypeInfoKind::Struct { layout, fields, .. }) => {
+                (Arc::clone(layout), Arc::clone(fields))
+            }
+            _ => unreachable!("live StructType must resolve in engine type registry"),
+        };
         StructRefPre {
             store: ctx.inner().store_id(),
             ty,
-            layout: Layout::for_struct(&fields),
+            layout,
+            fields,
         }
     }
 }
@@ -72,9 +83,8 @@ impl StructRef {
         }
         let mut ctx = store.as_context_mut();
         ctx.inner().check_handle(allocator.store);
-        let field_types: Vec<_> = allocator.ty.fields().collect();
-        for ((slot, field_ty), v) in slots.iter().zip(&field_types).zip(fields) {
-            if !slot_accepts(*slot, v) || !field_value_matches(ctx.inner(), field_ty, v)? {
+        for (meta, v) in allocator.fields.iter().zip(fields) {
+            if !slot_accepts(meta.slot, v) || !storage_check_matches(ctx.inner(), meta.check, v)? {
                 return Err(Error::msg("struct field value has the wrong type"));
             }
         }
@@ -101,9 +111,8 @@ impl Rooted<StructRef> {
         let inner = ctx.inner();
         let slot = self.gc_slot_checked(inner)?;
         let obj = gc_object(inner, slot)?;
-        let layout = Layout::for_struct(&inner.engine().struct_fields(obj.header.type_id)?);
-        let field = layout
-            .field(index)
+        let field = inner
+            .struct_field_slot(obj.header.type_id, index)?
             .ok_or_else(|| Error::msg("struct field index out of bounds"))?;
         inner.root_host_result(read_slot(field, &obj.data))
     }
@@ -127,7 +136,7 @@ impl Rooted<StructRef> {
         );
         let slot = self.gc_slot_checked(inner)?;
         let type_id = gc_object(inner, slot)?.header.type_id;
-        Ok(inner.engine().is_subtype(type_id, ty.canonical_id()))
+        Ok(inner.object_is_subtype(type_id, ty.canonical_id()))
     }
 
     /// Writes `value` to field `index`. Errors if the field is out of bounds, immutable, or
@@ -137,23 +146,19 @@ impl Rooted<StructRef> {
         let inner = ctx.inner_mut();
         let slot = self.gc_slot_checked(inner)?;
         let type_id = gc_object(inner, slot)?.header.type_id;
-        let fields = inner.engine().struct_fields(type_id)?;
-        let field_ty = fields
-            .get(index)
+        let meta = inner
+            .struct_field_meta(type_id, index)?
             .ok_or_else(|| Error::msg("struct field index out of bounds"))?;
-        if field_ty.mutability() != Mutability::Var {
+        if !meta.mutable {
             return Err(Error::msg("struct field is not mutable"));
         }
-        let field = Layout::for_struct(&fields)
-            .field(index)
-            .ok_or_else(|| Error::msg("struct field index out of bounds"))?;
-        if !slot_accepts(field, &value) || !field_value_matches(inner, field_ty, &value)? {
+        if !slot_accepts(meta.slot, &value) || !storage_check_matches(inner, meta.check, &value)? {
             return Err(Error::msg("struct field value has the wrong type"));
         }
         let obj = inner
             .gc_object_mut(slot)
             .ok_or_else(|| Error::msg("dangling gc reference"))?;
-        write_slot(field, &mut obj.data, value);
+        write_slot(meta.slot, &mut obj.data, value);
         Ok(())
     }
 
@@ -176,12 +181,13 @@ pub struct ArrayRef {
 }
 
 /// Pre-allocation handle for [`ArrayRef::new`]: holds the `ArrayType` (a registration) + cached
-/// element layout (like [`StructRefPre`]).
+/// element layout and handle-free field metadata (like [`StructRefPre`]).
 #[derive(Debug)]
 pub struct ArrayRefPre {
     store: u64,
     ty: ArrayType,
     layout: ArrayLayout,
+    field: FieldMeta,
 }
 
 impl ArrayRefPre {
@@ -191,11 +197,16 @@ impl ArrayRefPre {
             ty.engine().same(ctx.engine()),
             "GC type used with a store from a different engine"
         );
-        let layout = Layout::for_array(&ty.field_type());
+        let info = ctx.engine().type_info(ty.canonical_id());
+        let (layout, field) = match info.as_deref().map(|i| &i.kind) {
+            Some(TypeInfoKind::Array { layout, field, .. }) => (*layout, *field),
+            _ => unreachable!("live ArrayType must resolve in engine type registry"),
+        };
         ArrayRefPre {
             store: ctx.inner().store_id(),
             ty,
             layout,
+            field,
         }
     }
 }
@@ -336,7 +347,7 @@ impl ArrayRef {
         count: usize,
     ) -> Result<usize> {
         inner.check_handle(allocator.store);
-        if allocator.ty.element_type() != expected {
+        if !allocator.layout.matches_packed_storage(&expected) {
             return Err(Error::msg(format!(
                 "element type mismatch: cannot initialize a non-{expected:?} array from a slice"
             )));
@@ -353,9 +364,8 @@ impl ArrayRef {
     }
 
     fn check_elem(inner: &StoreInner, allocator: &ArrayRefPre, elem: &Val) -> Result<()> {
-        let field_ty = allocator.ty.field_type();
-        if !slot_accepts(allocator.layout.elem_at(0), elem)
-            || !field_value_matches(inner, &field_ty, elem)?
+        if !slot_accepts(allocator.field.slot, elem)
+            || !storage_check_matches(inner, allocator.field.check, elem)?
         {
             return Err(Error::msg("array element value has the wrong type"));
         }
@@ -411,8 +421,8 @@ impl Rooted<ArrayRef> {
         let inner = ctx.inner();
         let slot = self.gc_slot_checked(inner)?;
         let obj = gc_object(inner, slot)?;
-        let stride = Layout::for_array(&inner.engine().array_field(obj.header.type_id)?).stride();
-        Ok(obj.array_len(stride))
+        let (layout, _) = inner.array_layout_info(obj.header.type_id)?;
+        Ok(obj.array_len(layout.stride()))
     }
 
     /// Reads element `index`.
@@ -421,7 +431,7 @@ impl Rooted<ArrayRef> {
         let inner = ctx.inner();
         let slot = self.gc_slot_checked(inner)?;
         let obj = gc_object(inner, slot)?;
-        let layout = Layout::for_array(&inner.engine().array_field(obj.header.type_id)?);
+        let (layout, _) = inner.array_layout_info(obj.header.type_id)?;
         if index >= obj.array_len(layout.stride()) {
             return Err(Error::msg("array index out of bounds"));
         }
@@ -476,13 +486,13 @@ impl Rooted<ArrayRef> {
     ) -> Result<&[u8]> {
         let slot = self.gc_slot_checked(inner)?;
         let obj = gc_object(inner, slot)?;
-        let field_ty = inner.engine().array_field(obj.header.type_id)?;
-        if *field_ty.element_type() != expected {
+        let (layout, _) = inner.array_layout_info(obj.header.type_id)?;
+        if !layout.matches_packed_storage(&expected) {
             return Err(Error::msg(format!(
                 "element type mismatch: cannot copy a non-{expected:?} array into a slice"
             )));
         }
-        let len = obj.array_len(Layout::for_array(&field_ty).stride());
+        let len = obj.array_len(layout.stride());
         let dst_len = u32::try_from(dst_len).map_err(|_| Error::msg("destination too large"))?;
         if dst_len != len {
             return Err(Error::msg(format!(
@@ -527,14 +537,13 @@ impl Rooted<ArrayRef> {
     ) -> Result<&[u8]> {
         let slot = self.gc_slot_checked(inner)?;
         let obj = gc_object(inner, slot)?;
-        let field_ty = inner.engine().array_field(obj.header.type_id)?;
-        if *field_ty.element_type() != expected {
+        let (layout, _) = inner.array_layout_info(obj.header.type_id)?;
+        if !layout.matches_packed_storage(&expected) {
             return Err(Error::msg(format!(
                 "element type mismatch: cannot read a non-{expected:?} array into a slice"
             )));
         }
-        let stride = Layout::for_array(&field_ty).stride();
-        let range = element_byte_range(offset, count, stride)
+        let range = element_byte_range(offset, count, layout.stride())
             .ok_or_else(|| Error::msg("array read range overflows"))?;
         obj.data
             .get(range)
@@ -574,19 +583,16 @@ impl Rooted<ArrayRef> {
         count: usize,
     ) -> Result<&mut [u8]> {
         let slot = self.gc_slot_checked(inner)?;
-        let field_ty = inner
-            .engine()
-            .array_field(gc_object(inner, slot)?.header.type_id)?;
-        if *field_ty.element_type() != expected {
+        let (layout, mutable) = inner.array_layout_info(gc_object(inner, slot)?.header.type_id)?;
+        if !layout.matches_packed_storage(&expected) {
             return Err(Error::msg(format!(
                 "element type mismatch: cannot write a slice into a non-{expected:?} array"
             )));
         }
-        if field_ty.mutability() != Mutability::Var {
+        if !mutable {
             return Err(Error::msg("array element is not mutable"));
         }
-        let stride = Layout::for_array(&field_ty).stride();
-        let range = element_byte_range(offset, count, stride)
+        let range = element_byte_range(offset, count, layout.stride())
             .ok_or_else(|| Error::msg("array write range overflows"))?;
         let obj = inner
             .gc_object_mut(slot)
@@ -603,16 +609,16 @@ impl Rooted<ArrayRef> {
         let inner = ctx.inner_mut();
         let slot = self.gc_slot_checked(inner)?;
         let type_id = gc_object(inner, slot)?.header.type_id;
-        let field_ty = inner.engine().array_field(type_id)?;
-        let len = gc_object(inner, slot)?.array_len(Layout::for_array(&field_ty).stride());
+        let (layout, field) = inner.array_type_info(type_id)?;
+        let len = gc_object(inner, slot)?.array_len(layout.stride());
         if index >= len {
             return Err(Error::msg("array index out of bounds"));
         }
-        if field_ty.mutability() != Mutability::Var {
+        if !field.mutable {
             return Err(Error::msg("array element is not mutable"));
         }
-        let elem = Layout::for_array(&field_ty).elem_at(index as usize);
-        if !slot_accepts(elem, &value) || !field_value_matches(inner, &field_ty, &value)? {
+        let elem = layout.elem_at(index as usize);
+        if !slot_accepts(elem, &value) || !storage_check_matches(inner, field.check, &value)? {
             return Err(Error::msg("array element value has the wrong type"));
         }
         let obj = inner
@@ -625,13 +631,6 @@ impl Rooted<ArrayRef> {
     /// Upcasts this `arrayref` to an `anyref`.
     pub fn to_anyref(self) -> Rooted<AnyRef> {
         self.cast()
-    }
-}
-
-fn field_value_matches(inner: &StoreInner, ty: &FieldType, value: &Val) -> Result<bool> {
-    match ty.element_type() {
-        StorageType::I8 | StorageType::I16 => Ok(matches!(value, Val::I32(_))),
-        StorageType::ValType(ty) => crate::extern_::val_matches_in_store(inner, value, ty),
     }
 }
 

@@ -35,12 +35,15 @@ pub(crate) enum Outcome {
         init: Ref,
         at: usize,
     },
-    /// A guest GC allocation outgrew the reservation: grow it to `reserved_target` bytes through the
-    /// (generic) limiter, then re-execute the allocating op. `bytes_needed` is the allocation's
-    /// charge (reported if the limiter denies growth). See `Execution::gc_reserve`.
+    /// A guest GC allocation outgrew the reservation (or survived collection at high occupancy):
+    /// grow it toward `reserved_target` bytes through the (generic) limiter, then re-execute the
+    /// allocating op. `bytes_needed` is the allocation's charge (reported if required growth is
+    /// denied). When `opportunistic` is true, the allocation already fits and a limiter denial is
+    /// ignored. See `Execution::gc_reserve`.
     GcGrow {
         reserved_target: usize,
         bytes_needed: u64,
+        opportunistic: bool,
     },
 }
 
@@ -109,11 +112,13 @@ pub(super) enum StepOutcome {
         at: usize,
         return_ip: u32,
     },
-    /// Grow the GC reservation to `reserved_target` bytes (limiter-consulted), then re-execute the
-    /// allocating op at `return_ip`. `bytes_needed` is the allocation's charge (reported on denial).
+    /// Grow the GC reservation toward `reserved_target` bytes (limiter-consulted), then re-execute
+    /// the allocating op at `return_ip`. `bytes_needed` is the allocation's charge (reported on
+    /// denial when `!opportunistic`).
     GcGrow {
         reserved_target: usize,
         bytes_needed: u64,
+        opportunistic: bool,
         return_ip: u32,
     },
 }

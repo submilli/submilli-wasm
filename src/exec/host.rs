@@ -269,7 +269,8 @@ fn drive<T>(exec: &mut Execution, store: &mut Store<T>, run_stop: usize) -> Resu
             Outcome::GcGrow {
                 reserved_target,
                 bytes_needed,
-            } => exec.do_grow_gc(store, reserved_target, bytes_needed)?,
+                opportunistic,
+            } => exec.do_grow_gc(store, reserved_target, bytes_needed, opportunistic)?,
         }
     }
 }
@@ -485,9 +486,14 @@ impl Execution {
         store: &mut Store<T>,
         reserved_target: usize,
         bytes_needed: u64,
+        opportunistic: bool,
     ) -> Result<()> {
         self.with_parked_host_operation(store, |store| {
-            store.grow_gc_reservation(reserved_target, bytes_needed)
+            if opportunistic {
+                store.grow_gc_reservation_opportunistic(reserved_target)
+            } else {
+                store.grow_gc_reservation(reserved_target, bytes_needed)
+            }
         })
     }
 

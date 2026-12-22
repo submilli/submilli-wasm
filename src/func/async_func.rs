@@ -2,8 +2,8 @@
 //!
 //! Split out of `func/mod.rs` to keep that file under the size cap. These are
 //! inherent-impl continuations of [`Func`]/[`TypedFunc`]; they reach the parent
-//! module's private helpers (`Callee`, `resolve_callee`, `check_args`,
-//! `default_results`) as a descendant module.
+//! module's private helpers (`Callee`, `resolve_callee`, `check_call`,
+//! `validate_results`) as a descendant module.
 
 use std::sync::Arc;
 
@@ -12,11 +12,11 @@ use super::direct_call::{
     DirectCallBoundary,
 };
 use super::wasm_ty::valtypes_of;
-use super::{check_call, check_host_call, default_results, validate_results};
+use super::{check_call, validate_results};
 use super::{Callee, Caller, Func, TypedFunc};
 use super::{WasmParams, WasmResults, WasmRet};
 use crate::func::into_async_func;
-use crate::store::{AsContextMut, FuncEntity};
+use crate::store::{AsContextMut, FuncEntity, HostSig};
 use crate::value::{FuncType, Val};
 use crate::Result;
 
@@ -24,12 +24,12 @@ async fn call_direct_host_async<S: AsContextMut>(
     store: &mut S,
     host_index: u32,
     params: &[Val],
-    ty: &crate::value::FuncType,
+    sig: &HostSig,
 ) -> Result<Vec<Val>> {
     nested_host_gates_async(store.as_context_mut().store_mut()).await?;
     preflight_direct_call(store.as_context_mut().inner_mut())?;
     let cb = store.as_context_mut().store_mut().async_host_funcs[host_index as usize].clone();
-    let mut out = default_results(ty);
+    let mut out = sig.result_defaults.to_vec();
     let boundary = DirectCallBoundary::capture(store.as_context().inner());
     let token = store.as_context_mut().inner_mut().begin_async_call_cleanup(
         Some(boundary.roots_mark),
@@ -60,12 +60,11 @@ async fn call_direct_host_async<S: AsContextMut>(
         }
     };
     finish_async_cleanup(store.as_context_mut().inner_mut(), boundary, cleanup)?;
-    let result_types: Vec<_> = ty.results().collect();
     finish_direct_host_call(
         store.as_context_mut().inner_mut(),
         boundary,
         out,
-        &result_types,
+        &sig.results,
         result,
     )
 }
@@ -178,20 +177,30 @@ impl Func {
                 let mut ctx = store.as_context_mut();
                 call_wasm_async(ctx.store_mut(), instance, func_index, params, n_results).await?
             }
-            Callee::Host(host_index) => {
-                let ty = self.ty(&store);
-                let result_tys = check_host_call(store.as_context().inner(), &ty, params, results)?;
+            Callee::Host(host_index, sig) => {
+                check_call(
+                    store.as_context().inner(),
+                    params,
+                    results.len(),
+                    &sig.params,
+                    &sig.results,
+                )?;
                 // The async gates: this call can suspend, even though its callee is sync.
                 nested_host_gates_async(store.as_context_mut().store_mut()).await?;
-                let out = call_direct_host(&mut store, host_index, params, &ty)?;
-                validate_results(store.as_context_mut().inner_mut(), &out, &result_tys)?;
+                let out = call_direct_host(&mut store, host_index, params, &sig)?;
+                validate_results(store.as_context_mut().inner_mut(), &out, &sig.results)?;
                 out
             }
-            Callee::HostAsync(host_index) => {
-                let ty = self.ty(&store);
-                let result_tys = check_host_call(store.as_context().inner(), &ty, params, results)?;
-                let out = call_direct_host_async(&mut store, host_index, params, &ty).await?;
-                validate_results(store.as_context_mut().inner_mut(), &out, &result_tys)?;
+            Callee::HostAsync(host_index, sig) => {
+                check_call(
+                    store.as_context().inner(),
+                    params,
+                    results.len(),
+                    &sig.params,
+                    &sig.results,
+                )?;
+                let out = call_direct_host_async(&mut store, host_index, params, &sig).await?;
+                validate_results(store.as_context_mut().inner_mut(), &out, &sig.results)?;
                 out
             }
         };

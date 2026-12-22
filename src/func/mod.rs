@@ -22,7 +22,7 @@ use crate::engine::Engine;
 use crate::extern_::Extern;
 use crate::instance::Instance;
 use crate::store::{
-    AsContext, AsContextMut, FuncEntity, StoreContext, StoreContextMut, StoreInner,
+    AsContext, AsContextMut, FuncEntity, HostSig, StoreContext, StoreContextMut, StoreInner,
 };
 use crate::value::{FuncType, Val};
 use crate::Result;
@@ -56,12 +56,12 @@ impl Func {
     }
 }
 
-/// The resolved kind of a callee, with the entity's Copy fields extracted.
+/// The resolved kind of a callee, with the entity's Copy/Arc fields extracted.
 enum Callee {
     Wasm(Instance, u32),
-    Host(u32),
+    Host(u32, Arc<HostSig>),
     #[cfg(feature = "async")]
-    HostAsync(u32),
+    HostAsync(u32, Arc<HostSig>),
 }
 
 impl Func {
@@ -121,21 +121,27 @@ impl Func {
                 let mut ctx = store.as_context_mut();
                 return call_wasm(ctx.store_mut(), instance, func_index, params, results);
             }
-            Callee::Host(host_index) => {
-                let ty = self.ty(&store);
-                let result_tys = check_host_call(store.as_context().inner(), &ty, params, results)?;
+            Callee::Host(host_index, sig) => {
+                check_call(
+                    store.as_context().inner(),
+                    params,
+                    results.len(),
+                    &sig.params,
+                    &sig.results,
+                )?;
                 direct_call::nested_host_gates(store.as_context_mut().store_mut())?;
-                let out = direct_call::call_direct_host(&mut store, host_index, params, &ty)?;
-                validate_results(store.as_context_mut().inner_mut(), &out, &result_tys)?;
+                let out = direct_call::call_direct_host(&mut store, host_index, params, &sig)?;
+                validate_results(store.as_context_mut().inner_mut(), &out, &sig.results)?;
                 out
             }
             #[cfg(feature = "async")]
-            Callee::HostAsync(_) => {
-                check_host_call(
+            Callee::HostAsync(_, sig) => {
+                check_call(
                     store.as_context().inner(),
-                    &self.ty(&store),
                     params,
-                    results,
+                    results.len(),
+                    &sig.params,
+                    &sig.results,
                 )?;
                 return Err(crate::Error::msg(
                     "cannot call an async host function synchronously; use `call_async`",
@@ -146,16 +152,20 @@ impl Func {
         Ok(())
     }
 
-    /// Extracts the callee's `Copy` fields, releasing the entity borrow before the call.
+    /// Extracts the callee's fields, releasing the entity borrow before the call.
     fn resolve_callee(self, inner: &StoreInner) -> Callee {
         match inner.func(self) {
             FuncEntity::Wasm {
                 instance,
                 func_index,
             } => Callee::Wasm(*instance, *func_index),
-            FuncEntity::Host { host_index, .. } => Callee::Host(*host_index),
+            FuncEntity::Host {
+                host_index, sig, ..
+            } => Callee::Host(*host_index, Arc::clone(sig)),
             #[cfg(feature = "async")]
-            FuncEntity::HostAsync { host_index, .. } => Callee::HostAsync(*host_index),
+            FuncEntity::HostAsync {
+                host_index, sig, ..
+            } => Callee::HostAsync(*host_index, Arc::clone(sig)),
         }
     }
 
@@ -201,11 +211,6 @@ impl Func {
     }
 }
 
-/// A zero/default-initialized results buffer sized to `ty`'s results.
-fn default_results(ty: &FuncType) -> Vec<Val> {
-    ty.results().map(|t| Val::default_for_valtype(&t)).collect()
-}
-
 /// The wasm-callee half of [`Func::call`]. The signature comes from the module's per-type cache
 /// rather than being re-materialized on every call.
 fn call_wasm<T>(
@@ -224,19 +229,6 @@ fn call_wasm<T>(
     // rooting) reference results.
     let target = (instance, func_index, code);
     crate::exec::host::execute(store, target, &args, result_tys, results)
-}
-
-/// [`check_call`] against a host callee's signature (materialized here; host signatures aren't
-/// module-cached), returning its result types.
-fn check_host_call(
-    inner: &StoreInner,
-    ty: &FuncType,
-    params: &[Val],
-    results: &[Val],
-) -> Result<Vec<crate::value::ValType>> {
-    let (param_tys, result_tys) = ty.signature();
-    check_call(inner, params, results.len(), &param_tys, &result_tys)?;
-    Ok(result_tys)
 }
 
 /// Checks the arguments, then the results buffer's length, against a callee's signature.
@@ -344,6 +336,13 @@ pub struct Caller<'a, T: 'static> {
 impl<'a, T: 'static> Caller<'a, T> {
     pub(crate) fn new(store: StoreContextMut<'a, T>, instance: Option<Instance>) -> Self {
         Caller { store, instance }
+    }
+
+    pub(crate) fn reborrow(&mut self) -> Caller<'_, T> {
+        Caller {
+            store: self.store.as_context_mut(),
+            instance: self.instance,
+        }
     }
 }
 

@@ -12,9 +12,9 @@
 //! entries (the `extern_seen`/`exn_seen` sets); whatever isn't visited is freed in the sweep, its
 //! byte charge credited back to the shared GC budget.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::canon::{Layout, RefKind, Slot};
+use crate::canon::{CanonicalTypeId, RefKind, TracePlan};
 use crate::error::InternalError;
 use crate::value::{Ref, Val};
 use crate::Result;
@@ -42,6 +42,7 @@ impl StoreInner {
         if !self.gc.is_collecting() {
             return Ok(());
         }
+        self.gc.record_collection();
         let mut work: Vec<Reached> = Vec::new();
         for &(handle, kind) in stack_roots {
             seed_handle(&mut work, handle, kind);
@@ -71,6 +72,9 @@ impl StoreInner {
     fn trace_reachable(&mut self, mut work: Vec<Reached>) -> Result<(HashSet<u32>, HashSet<u32>)> {
         let mut extern_seen = HashSet::new();
         let mut exn_seen = HashSet::new();
+        // Per-collection cache of precomputed trace plans so each distinct canonical type touches
+        // the engine's `TypeRegistry` read lock at most once per collection.
+        let mut plans: HashMap<CanonicalTypeId, TracePlan> = HashMap::new();
         while let Some(r) = work.pop() {
             match r {
                 Reached::Gc(i) => {
@@ -78,7 +82,7 @@ impl StoreInner {
                         return Err(InternalError::GcMetadata("dangling GC root").into());
                     }
                     if self.gc.mark(i) {
-                        self.trace_gc(i, &mut work)?;
+                        self.trace_gc(i, &mut plans, &mut work)?;
                     }
                 }
                 Reached::Extern(i) => {
@@ -126,46 +130,95 @@ impl StoreInner {
         }
     }
 
-    /// Traces a freshly-marked GC object's reference fields/elements (via its `Layout`).
-    fn trace_gc(&self, index: u32, work: &mut Vec<Reached>) -> Result<()> {
+    /// Traces a freshly-marked GC object's reference fields/elements via its cached `TracePlan`.
+    fn trace_gc(
+        &self,
+        index: u32,
+        plans: &mut HashMap<CanonicalTypeId, TracePlan>,
+        work: &mut Vec<Reached>,
+    ) -> Result<()> {
         let obj = self
             .gc
             .get(index)
             .ok_or(InternalError::GcMetadata("marked GC object is missing"))?;
         match obj.header.kind {
-            ObjKind::Struct => {
-                let fields = self
-                    .engine()
-                    .struct_fields(obj.header.type_id)
-                    .map_err(|_| InternalError::GcMetadata("struct type metadata is missing"))?;
-                for &slot in Layout::for_struct(&fields).fields() {
-                    seed_slot(work, slot, &obj.data)?;
-                }
-            }
-            ObjKind::Array => {
-                let field = self
-                    .engine()
-                    .array_field(obj.header.type_id)
-                    .map_err(|_| InternalError::GcMetadata("array type metadata is missing"))?;
-                let layout = Layout::for_array(&field);
-                if layout.stride() == 0 || obj.data.len() % layout.stride() != 0 {
-                    return Err(InternalError::GcMetadata(
-                        "array body does not match its element layout",
-                    )
-                    .into());
-                }
-                for i in 0..obj.array_len(layout.stride()) as usize {
-                    seed_slot(work, layout.elem_at(i), &obj.data)?;
-                }
-            }
+            ObjKind::Struct => self.trace_struct(obj, plans, work),
+            ObjKind::Array => self.trace_array(obj, plans, work),
             ObjKind::Extern => {
                 let idx = obj.extern_index().ok_or(InternalError::GcMetadata(
                     "extern wrapper body is truncated",
                 ))?;
                 work.push(Reached::Extern(idx));
+                Ok(())
+            }
+        }
+    }
+
+    fn trace_struct(
+        &self,
+        obj: &super::GcObject,
+        plans: &mut HashMap<CanonicalTypeId, TracePlan>,
+        work: &mut Vec<Reached>,
+    ) -> Result<()> {
+        let missing = "struct type metadata is missing";
+        let TracePlan::Struct { size, refs } =
+            self.lookup_trace_plan(plans, obj.header.type_id, missing)?
+        else {
+            return Err(InternalError::GcMetadata(missing).into());
+        };
+        if obj.data.len() < *size {
+            return Err(InternalError::GcMetadata("reference slot exceeds object body").into());
+        }
+        for &(offset, kind) in refs.iter() {
+            seed_ref_bytes(work, offset, kind, &obj.data)?;
+        }
+        Ok(())
+    }
+
+    fn trace_array(
+        &self,
+        obj: &super::GcObject,
+        plans: &mut HashMap<CanonicalTypeId, TracePlan>,
+        work: &mut Vec<Reached>,
+    ) -> Result<()> {
+        let missing = "array type metadata is missing";
+        let TracePlan::Array { stride, elem_ref } =
+            *self.lookup_trace_plan(plans, obj.header.type_id, missing)?
+        else {
+            return Err(InternalError::GcMetadata(missing).into());
+        };
+        if stride == 0 || !obj.data.len().is_multiple_of(stride) {
+            return Err(
+                InternalError::GcMetadata("array body does not match its element layout").into(),
+            );
+        }
+        // Primitive scalar (and funcref) arrays hold no GC-managed references: skip in O(1).
+        if let Some(kind) = elem_ref {
+            for chunk in obj.data.chunks_exact(stride) {
+                seed_handle(work, le_u32(chunk), kind);
             }
         }
         Ok(())
+    }
+
+    /// Resolves `type_id`'s precomputed trace plan, populating the per-collection cache on miss.
+    fn lookup_trace_plan<'a>(
+        &self,
+        plans: &'a mut HashMap<CanonicalTypeId, TracePlan>,
+        type_id: CanonicalTypeId,
+        missing_msg: &'static str,
+    ) -> Result<&'a TracePlan> {
+        use std::collections::hash_map::Entry;
+        match plans.entry(type_id) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let plan = self
+                    .type_info(type_id)
+                    .map(|info| info.trace_plan())
+                    .ok_or(InternalError::GcMetadata(missing_msg))?;
+                Ok(entry.insert(plan))
+            }
+        }
     }
 
     /// Traces an `externref` entry: an internalized `anyref` chains back into the GC heap; a host
@@ -232,16 +285,19 @@ fn seed_ref(work: &mut Vec<Reached>, r: &Ref) {
     }
 }
 
-/// Seeds from one packed slot of an object body (only reference slots carry a handle to trace).
-fn seed_slot(work: &mut Vec<Reached>, slot: Slot, data: &[u8]) -> Result<()> {
-    if let Slot::Ref { offset, kind } = slot {
-        let end = offset
-            .checked_add(4)
-            .ok_or(InternalError::GcMetadata("reference slot offset overflow"))?;
-        let bytes = data.get(offset..end).ok_or(InternalError::GcMetadata(
-            "reference slot exceeds object body",
-        ))?;
-        seed_handle(work, le_u32(bytes), kind);
-    }
+/// Seeds from one packed reference field of a struct body.
+fn seed_ref_bytes(
+    work: &mut Vec<Reached>,
+    offset: usize,
+    kind: RefKind,
+    data: &[u8],
+) -> Result<()> {
+    let end = offset
+        .checked_add(4)
+        .ok_or(InternalError::GcMetadata("reference slot offset overflow"))?;
+    let bytes = data.get(offset..end).ok_or(InternalError::GcMetadata(
+        "reference slot exceeds object body",
+    ))?;
+    seed_handle(work, le_u32(bytes), kind);
     Ok(())
 }

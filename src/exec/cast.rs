@@ -153,7 +153,7 @@ fn concrete_matches(
         },
         AggKind::Struct | AggKind::Array => gc_type_id(inner, value)?,
     };
-    Ok(actual.is_some_and(|a| inner.engine().is_subtype(a, target_id)))
+    Ok(actual.is_some_and(|a| inner.object_is_subtype(a, target_id)))
 }
 
 /// The decoded `anyref` handle of a non-null `anyref` value, if it is one.

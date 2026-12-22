@@ -107,7 +107,7 @@ pub(crate) fn nested_host_epoch_action<T>(store: &mut Store<T>) -> Result<Update
     let action = match action {
         Ok(action) => action,
         Err(payload) => {
-            super::guard::restore_after_panic(
+            super::guard::restore_direct_after_panic(
                 &mut store.inner,
                 roots_mark,
                 pending,
@@ -121,7 +121,12 @@ pub(crate) fn nested_host_epoch_action<T>(store: &mut Store<T>) -> Result<Update
     store.inner.recover_cancelled_async_calls();
     store.inner.gc_roots_truncate(roots_mark);
     store.epoch_callback = cb;
-    if let Some(error) = store.inner.internal_error() {
+    let internal_error = if store.inner.has_parked_execution() {
+        store.inner.internal_error()
+    } else {
+        store.inner.take_internal_error()
+    };
+    if let Some(error) = internal_error {
         return Err(error);
     }
     action

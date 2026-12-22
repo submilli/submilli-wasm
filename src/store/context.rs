@@ -75,6 +75,12 @@ impl<'a, T: 'static> StoreContextMut<'a, T> {
         self.0.set_fuel(fuel)
     }
 
+    /// Checks whether this store's epoch deadline has been reached (see
+    /// [`Store::check_epoch_deadline`]).
+    pub fn check_epoch_deadline(&mut self) -> Result<()> {
+        self.0.check_epoch_deadline()
+    }
+
     #[cfg(feature = "async")]
     pub fn fuel_async_yield_interval(&mut self, interval: Option<u64>) -> Result<()> {
         self.0.fuel_async_yield_interval(interval)
